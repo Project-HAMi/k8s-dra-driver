@@ -36,6 +36,7 @@ const checkpointGroup = "checkpoint.internal.project-hami.io"
 type checkpointStore interface {
 	Read() (*checkpointapi.Checkpoint, error)
 	Write(*checkpointapi.Checkpoint) error
+	Update(func(*checkpointapi.Checkpoint) error) error
 }
 
 // newCheckpointStore opens the driver checkpoint in dir. A legacy kubelet

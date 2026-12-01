@@ -34,6 +34,7 @@ import (
 	"k8s.io/klog/v2"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 
+	checkpointapi "github.com/Project-HAMi/dra-lib/api/checkpoint/v1"
 	"github.com/sirupsen/logrus"
 
 	configapi "github.com/NVIDIA/k8s-dra-driver-gpu/api/nvidia.com/resource/v1beta1"
@@ -224,72 +225,169 @@ func (s *DeviceState) initCheckpoint(ctx context.Context, currentBootID string) 
 	return nil
 }
 
+// PrepareResult is the outcome of preparing one claim.
+type PrepareResult struct {
+	Devices []kubeletplugin.Device
+	Err     error
+}
+
 func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceClaim) ([]kubeletplugin.Device, error) {
+	r := s.PrepareClaims(ctx, []*resourceapi.ResourceClaim{claim})[string(claim.UID)]
+	return r.Devices, r.Err
+}
+
+// PrepareClaims prepares the claims of one kubelet call. The checkpoint is
+// written once to mark all claims to prepare as PrepareStarted and once to mark
+// the prepared ones PrepareCompleted, independent of the number of claims.
+func (s *DeviceState) PrepareClaims(ctx context.Context, claims []*resourceapi.ResourceClaim) map[string]PrepareResult {
 	tplock0 := time.Now()
 	s.Lock()
 	defer s.Unlock()
 	klog.V(6).Infof("t_prep_state_lock_acq %.3f s", time.Since(tplock0).Seconds())
 
-	claimUID := string(claim.UID)
+	results := make(map[string]PrepareResult, len(claims))
+	fail := func(claims []*resourceapi.ResourceClaim, err error) {
+		for _, claim := range claims {
+			results[string(claim.UID)] = PrepareResult{Err: err}
+		}
+	}
 
 	tgcp0 := time.Now()
 	cp, err := s.getCheckpoint(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("unable to get checkpoint: %v", err)
+		fail(claims, fmt.Errorf("unable to get checkpoint: %v", err))
+		return results
 	}
 	klog.V(7).Infof("t_prep_get_checkpoint %.3f s", time.Since(tgcp0).Seconds())
 
-	// Check for existing 'completed' claim preparation before updating the
-	// checkpoint with 'PrepareStarted'. Otherwise, we effectively mark a
-	// perfectly prepared claim as only partially prepared, which may have
-	// negative side effects during Unprepare().
-	preparedClaim, exists := cp.PreparedClaims[claimUID]
-	if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareCompleted {
-		// Make this a noop. Associated device(s) has/ave been prepared by us.
-		// Prepare() must be idempotent, as it may be invoked more than once per
-		// claim (and actual device preparation must happen at most once).
-		klog.V(4).Infof("Skip prepare: claim already in PrepareCompleted state: %s", ResourceClaimToString(claim))
-		return preparedClaim.PreparedDevices.GetDevices(), nil
-	}
-
-	if !featuregates.Enabled(featuregates.HAMiCoreSupport) {
-		// In certain scenarios, the same device can be prepared/allocated more than once for different claims
-		// due to races between data processing in different goroutines in the scheduler, or when pods are
-		// force-deleted while the kubelet still considers the devices allocated.
-		// To prevent this, we check whether any device requested in the incoming claim has already been prepared
-		// and fail the request if so (unless the prior preparation was performed with admin access).
-		// More details: https://github.com/kubernetes/kubernetes/pull/136269
-		if err := s.validateNoOverlappingPreparedDevices(cp, claim); err != nil {
-			return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
+	var toPrepare []*resourceapi.ResourceClaim
+	// Non-admin devices requested by claims accepted earlier in this call,
+	// which are not PrepareCompleted in the checkpoint yet.
+	pending := make(map[string]string)
+	for _, claim := range claims {
+		claimUID := string(claim.UID)
+		// Check for existing 'completed' claim preparation before updating the
+		// checkpoint with 'PrepareStarted'. Otherwise, we effectively mark a
+		// perfectly prepared claim as only partially prepared, which may have
+		// negative side effects during Unprepare().
+		preparedClaim, exists := cp.PreparedClaims[claimUID]
+		if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareCompleted {
+			// Make this a noop. Associated device(s) has/ave been prepared by us.
+			// Prepare() must be idempotent, as it may be invoked more than once per
+			// claim (and actual device preparation must happen at most once).
+			klog.V(4).Infof("Skip prepare: claim already in PrepareCompleted state: %s", ResourceClaimToString(claim))
+			results[claimUID] = PrepareResult{Devices: preparedClaim.PreparedDevices.GetDevices()}
+			continue
 		}
 
-		// Relevant for DynamicMIG: a previous preparation attempt for the same
-		// claim might have resulted in complete or partial GI/CI creation. Roll
-		// that back, and retry creation from scratch (that maybe can later be
-		// optimized into filling the gaps).
-		if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareStarted {
-			klog.V(4).Infof("Claim %s already in PrepareStarted state: attempt rollback before new prepare", ResourceClaimToString(claim))
-			if err := s.unpreparePartiallyPrepairedClaim(claimUID, preparedClaim, cp); err != nil {
-				return nil, fmt.Errorf("unprepare failed for partially prepared claim %s failed: %w", PreparedClaimToString(&preparedClaim, claimUID), err)
+		if !featuregates.Enabled(featuregates.HAMiCoreSupport) {
+			// In certain scenarios, the same device can be prepared/allocated more than once for different claims
+			// due to races between data processing in different goroutines in the scheduler, or when pods are
+			// force-deleted while the kubelet still considers the devices allocated.
+			// To prevent this, we check whether any device requested in the incoming claim has already been prepared
+			// and fail the request if so (unless the prior preparation was performed with admin access).
+			// More details: https://github.com/kubernetes/kubernetes/pull/136269
+			if err := s.validateNoOverlappingPreparedDevices(cp, claim); err != nil {
+				results[claimUID] = PrepareResult{Err: fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)}
+				continue
+			}
+			requested := s.requestedNonAdminDevices(claim)
+			if err := overlapWithinCall(requested, pending); err != nil {
+				results[claimUID] = PrepareResult{Err: fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)}
+				continue
+			}
+
+			// Relevant for DynamicMIG: a previous preparation attempt for the same
+			// claim might have resulted in complete or partial GI/CI creation. Roll
+			// that back, and retry creation from scratch (that maybe can later be
+			// optimized into filling the gaps).
+			if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareStarted {
+				klog.V(4).Infof("Claim %s already in PrepareStarted state: attempt rollback before new prepare", ResourceClaimToString(claim))
+				if err := s.unpreparePartiallyPrepairedClaim(claimUID, preparedClaim, cp); err != nil {
+					results[claimUID] = PrepareResult{Err: fmt.Errorf("unprepare failed for partially prepared claim %s failed: %w", PreparedClaimToString(&preparedClaim, claimUID), err)}
+					continue
+				}
+			}
+			for device := range requested {
+				pending[device] = claimUID
 			}
 		}
+		toPrepare = append(toPrepare, claim)
+	}
+	if len(toPrepare) == 0 {
+		return results
 	}
 
 	tucp0 := time.Now()
 	err = s.updateCheckpoint(ctx, func(cp *CheckpointState) {
-		cp.PreparedClaims[claimUID] = PreparedClaim{
-			CheckpointState: ClaimCheckpointStatePrepareStarted,
-			Status:          claim.Status,
-			Name:            claim.Name,
-			Namespace:       claim.Namespace,
+		for _, claim := range toPrepare {
+			cp.PreparedClaims[string(claim.UID)] = PreparedClaim{
+				CheckpointState: ClaimCheckpointStatePrepareStarted,
+				Status:          claim.Status,
+				Name:            claim.Name,
+				Namespace:       claim.Namespace,
+			}
 		}
 	})
 	if err != nil {
-		return nil, fmt.Errorf("unable to update checkpoint: %w", err)
+		fail(toPrepare, fmt.Errorf("unable to update checkpoint: %w", err))
+		return results
 	}
 	klog.V(6).Infof("t_prep_update_checkpoint %.3f s", time.Since(tucp0).Seconds())
-	klog.V(6).Infof("checkpoint updated for claim %v", claimUID)
+	klog.V(6).Infof("checkpoint updated for %d claim(s)", len(toPrepare))
 
+	prepared := make(map[string]PreparedDevices, len(toPrepare))
+	var completed []*resourceapi.ResourceClaim
+	for _, claim := range toPrepare {
+		preparedDevices, err := s.prepareClaimDevices(ctx, claim)
+		if err != nil {
+			results[string(claim.UID)] = PrepareResult{Err: err}
+			continue
+		}
+		prepared[string(claim.UID)] = preparedDevices
+		completed = append(completed, claim)
+	}
+	if len(completed) == 0 {
+		return results
+	}
+
+	tucp20 := time.Now()
+	err = s.updateCheckpoint(ctx, func(cp *CheckpointState) {
+		for _, claim := range completed {
+			cp.PreparedClaims[string(claim.UID)] = PreparedClaim{
+				CheckpointState: ClaimCheckpointStatePrepareCompleted,
+				Status:          claim.Status,
+				PreparedDevices: prepared[string(claim.UID)],
+			}
+		}
+	})
+	if err != nil {
+		fail(completed, fmt.Errorf("unable to update checkpoint: %w", err))
+		return results
+	}
+	klog.V(6).Infof("checkpoint updated for %d claim(s)", len(completed))
+	klog.V(7).Infof("t_prep_ucp2 %.3f s", time.Since(tucp20).Seconds())
+
+	for _, claim := range completed {
+		results[string(claim.UID)] = PrepareResult{Devices: prepared[string(claim.UID)].GetDevices()}
+	}
+	return results
+}
+
+// overlapWithinCall reports a requested device that an earlier claim of the
+// same kubelet call already requested.
+func overlapWithinCall(requested map[string]struct{}, pending map[string]string) error {
+	for device := range requested {
+		if other, found := pending[device]; found {
+			return fmt.Errorf("requested device %s is already allocated to different claim %s", device, other)
+		}
+	}
+	return nil
+}
+
+// prepareClaimDevices prepares the devices of a claim in PrepareStarted state
+// and writes its CDI spec.
+func (s *DeviceState) prepareClaimDevices(ctx context.Context, claim *resourceapi.ResourceClaim) (PreparedDevices, error) {
 	tprep0 := time.Now()
 	preparedDevices, err := s.prepareDevices(ctx, claim)
 	klog.V(6).Infof("t_prep_core %.3f s (claim %s)", time.Since(tprep0).Seconds(), ResourceClaimToString(claim))
@@ -310,26 +408,11 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	}
 
 	tccsf0 := time.Now()
-	if err := s.cdi.CreateClaimSpecFile(claimUID, preparedDevices); err != nil {
+	if err := s.cdi.CreateClaimSpecFile(string(claim.UID), preparedDevices); err != nil {
 		return nil, fmt.Errorf("unable to create CDI spec file for claim: %w", err)
 	}
 	klog.V(7).Infof("t_prep_ccsf %.3f s", time.Since(tccsf0).Seconds())
-
-	tucp20 := time.Now()
-	err = s.updateCheckpoint(ctx, func(cp *CheckpointState) {
-		cp.PreparedClaims[claimUID] = PreparedClaim{
-			CheckpointState: ClaimCheckpointStatePrepareCompleted,
-			Status:          claim.Status,
-			PreparedDevices: preparedDevices,
-		}
-	})
-	if err != nil {
-		return nil, fmt.Errorf("unable to update checkpoint: %w", err)
-	}
-	klog.V(6).Infof("checkpoint updated for claim %v", claimUID)
-	klog.V(7).Infof("t_prep_ucp2 %.3f s", time.Since(tucp20).Seconds())
-
-	return preparedDevices.GetDevices(), nil
+	return preparedDevices, nil
 }
 
 // DestroyUnknownMIGDevices() relies on the checkpoint as the source of truth.
@@ -421,15 +504,58 @@ func (s *DeviceState) DestroyUnknownMIGDevices(ctx context.Context) {
 }
 
 func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.NamespacedObject) error {
+	return s.UnprepareClaims(ctx, []kubeletplugin.NamespacedObject{claimRef})[string(claimRef.UID)]
+}
+
+// UnprepareClaims unprepares the claims of one kubelet call and removes them
+// from the checkpoint with a single write.
+func (s *DeviceState) UnprepareClaims(ctx context.Context, claimRefs []kubeletplugin.NamespacedObject) map[string]error {
 	s.Lock()
 	defer s.Unlock()
-	klog.V(6).Infof("Unprepare() for claim '%s'", claimRef.String())
 
+	results := make(map[string]error, len(claimRefs))
 	checkpoint, err := s.getCheckpoint(ctx)
 	if err != nil {
-		return fmt.Errorf("unable to get checkpoint: %v", err)
+		for _, claimRef := range claimRefs {
+			results[string(claimRef.UID)] = fmt.Errorf("unable to get checkpoint: %v", err)
+		}
+		return results
 	}
 
+	var removed []kubeletplugin.NamespacedObject
+	for _, claimRef := range claimRefs {
+		klog.V(6).Infof("Unprepare() for claim '%s'", claimRef.String())
+		unprepared, err := s.unprepareClaim(ctx, checkpoint, claimRef)
+		results[string(claimRef.UID)] = err
+		if unprepared {
+			removed = append(removed, claimRef)
+		}
+	}
+	if len(removed) == 0 {
+		return results
+	}
+
+	// Mutate checkpoint reflecting that all devices for these claims have been
+	// unprepared, by virtue of removing their entries (based on claim UID) from
+	// the PreparedClaims map.
+	err = s.updateCheckpoint(ctx, func(cp *CheckpointState) {
+		for _, claimRef := range removed {
+			delete(cp.PreparedClaims, string(claimRef.UID))
+		}
+	})
+	for _, claimRef := range removed {
+		if err != nil {
+			results[string(claimRef.UID)] = fmt.Errorf("error deleting claim from checkpoint: unable to update checkpoint: %w", err)
+			continue
+		}
+		klog.V(6).Infof("Deleted claim from checkpoint: %s", claimRef.String())
+	}
+	return results
+}
+
+// unprepareClaim tears down the devices of one claim. It reports whether the
+// claim must be removed from the checkpoint.
+func (s *DeviceState) unprepareClaim(ctx context.Context, checkpoint *CheckpointState, claimRef kubeletplugin.NamespacedObject) (bool, error) {
 	claimUID := string(claimRef.UID)
 	pc, exists := checkpoint.PreparedClaims[claimUID]
 	if !exists {
@@ -438,20 +564,20 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 		// Prepare+Checkpoint are done transactionally). Note that
 		// claimRef.String() contains namespace, name, UID.
 		klog.V(2).Infof("Unprepare noop: claim not found in checkpoint data: %v", claimRef.String())
-		return nil
+		return false, nil
 	}
 
 	switch pc.CheckpointState {
 	case ClaimCheckpointStatePrepareStarted:
 		if err := s.unpreparePartiallyPrepairedClaim(claimUID, pc, checkpoint); err != nil {
-			return fmt.Errorf("unprepare failed for partially prepared claim %s failed: %w", claimRef.String(), err)
+			return false, fmt.Errorf("unprepare failed for partially prepared claim %s failed: %w", claimRef.String(), err)
 		}
 	case ClaimCheckpointStatePrepareCompleted:
 		if err := s.unprepareDevices(ctx, claimUID, pc.PreparedDevices); err != nil {
-			return fmt.Errorf("unprepare devices failed for claim %s: %w", claimRef.String(), err)
+			return false, fmt.Errorf("unprepare devices failed for claim %s: %w", claimRef.String(), err)
 		}
 	default:
-		return fmt.Errorf("unsupported ClaimCheckpointState: %v", pc.CheckpointState)
+		return false, fmt.Errorf("unsupported ClaimCheckpointState: %v", pc.CheckpointState)
 	}
 
 	if featuregates.Enabled(featuregates.PassthroughSupport) {
@@ -463,7 +589,7 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 			}
 			err := s.discoverSiblingAllocatables(allocatableDevice)
 			if err != nil {
-				return fmt.Errorf("error discovering sibling allocatables: %w", err)
+				return false, fmt.Errorf("error discovering sibling allocatables: %w", err)
 			}
 		}
 	}
@@ -477,15 +603,7 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 		// attempting to remove the claim from the checkpoint.
 		klog.Errorf("unable to delete CDI spec file for claim %s: %s", claimRef.String(), err)
 	}
-
-	// Mutate checkpoint reflecting that all devices for this claim have been
-	// unprepared, by virtue of removing its entry (based on claim UID) from the
-	// PreparedClaims map.
-	err = s.deleteClaimFromCheckpoint(ctx, claimRef)
-	if err != nil {
-		return fmt.Errorf("error deleting claim from checkpoint: %w", err)
-	}
-	return nil
+	return true, nil
 }
 
 // Revert HAMi-Core cache setup or potentially partial MIG device creation (not
@@ -618,32 +736,18 @@ func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*Checkpo
 	defer release()
 	klog.V(7).Info("acquired cplock (updateCheckpoint)")
 
-	checkpoint, err := s.checkpoints.Read()
-	if err != nil {
-		return fmt.Errorf("updateCheckpoint: unable to get checkpoint: %w", err)
-	}
-
-	// The converted state always has a non-nil `PreparedClaims` map, so
-	// insertion is safe.
-	cp := checkpointStateFromAPI(checkpoint)
-	mutate(cp)
-
-	err = s.checkpoints.Write(checkpointStateToAPI(cp))
+	err = s.checkpoints.Update(func(checkpoint *checkpointapi.Checkpoint) error {
+		// The converted state always has a non-nil `PreparedClaims` map, so
+		// insertion is safe.
+		cp := checkpointStateFromAPI(checkpoint)
+		mutate(cp)
+		*checkpoint = *checkpointStateToAPI(cp)
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("unable to create checkpoint: %w", err)
 	}
 	klog.V(6).Infof("t_checkpoint_update_total %.3f s", time.Since(tucp0).Seconds())
-	return nil
-}
-
-func (s *DeviceState) deleteClaimFromCheckpoint(ctx context.Context, claimRef kubeletplugin.NamespacedObject) error {
-	err := s.updateCheckpoint(ctx, func(cp *CheckpointState) {
-		delete(cp.PreparedClaims, string(claimRef.UID))
-	})
-	if err != nil {
-		return fmt.Errorf("unable to update checkpoint: %w", err)
-	}
-	klog.V(6).Infof("Deleted claim from checkpoint: %s", claimRef.String())
 	return nil
 }
 

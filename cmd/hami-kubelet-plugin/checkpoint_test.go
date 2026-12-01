@@ -22,9 +22,14 @@ import (
 	"path/filepath"
 	"testing"
 
+	checkpointapi "github.com/Project-HAMi/dra-lib/api/checkpoint/v1"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/types"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 )
 
@@ -117,4 +122,78 @@ func TestLegacyCheckpointMigrates(t *testing.T) {
 			assert.Equal(t, migrated, again)
 		})
 	}
+}
+
+type countingCheckpointStore struct {
+	checkpointStore
+	writes int
+}
+
+func (c *countingCheckpointStore) Write(cp *checkpointapi.Checkpoint) error {
+	c.writes++
+	return c.checkpointStore.Write(cp)
+}
+
+func (c *countingCheckpointStore) Update(mutate func(*checkpointapi.Checkpoint) error) error {
+	cp, err := c.Read()
+	if err != nil {
+		return err
+	}
+	if err := mutate(cp); err != nil {
+		return err
+	}
+	return c.Write(cp)
+}
+
+// A kubelet call writes the checkpoint twice (claims started, claims
+// completed) no matter how many claims it carries, and unprepare writes once.
+func TestKubeletCallWritesCheckpointPerPhase(t *testing.T) {
+	ctx := context.Background()
+	claims := []*resourceapi.ResourceClaim{
+		testHAMiClaim(t, "uid-a", 30, "4Gi"),
+		testHAMiClaim(t, "uid-b", 50, "2Gi"),
+		testHAMiClaim(t, "uid-c", 10, "1Gi"),
+	}
+	s := newTestPrepareDeviceState(t, claims...)
+	counter := &countingCheckpointStore{checkpointStore: s.checkpoints}
+	s.checkpoints = counter
+
+	var refs []kubeletplugin.NamespacedObject
+	for uid, r := range s.PrepareClaims(ctx, claims) {
+		require.NoError(t, r.Err, uid)
+	}
+	assert.Equal(t, 2, counter.writes)
+	cp, err := s.getCheckpoint(ctx)
+	require.NoError(t, err)
+	for _, claim := range claims {
+		assert.Equal(t, ClaimCheckpointStatePrepareCompleted, cp.PreparedClaims[string(claim.UID)].CheckpointState)
+		refs = append(refs, kubeletplugin.NamespacedObject{
+			UID: claim.UID, NamespacedName: types.NamespacedName{Namespace: claim.Namespace, Name: claim.Name},
+		})
+	}
+
+	for uid, err := range s.UnprepareClaims(ctx, refs) {
+		require.NoError(t, err, uid)
+	}
+	assert.Equal(t, 3, counter.writes)
+	cp, err = s.getCheckpoint(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, cp.PreparedClaims)
+}
+
+// Two claims of one kubelet call must not both get the same non-admin device.
+func TestPrepareClaimsRejectsOverlapWithinCall(t *testing.T) {
+	if version.NVVesion() == "" {
+		t.Skip("requires the version injected by -ldflags; run `make test`")
+	}
+	// HAMi-core GPUs are shared on purpose; the check applies to exclusive devices.
+	featuregatetesting.SetFeatureGateDuringTest(t, featuregates.FeatureGates(), featuregates.HAMiCoreSupport, false)
+	ctx := context.Background()
+	s := newTestDeviceState(t)
+	claimA := testHAMiClaim(t, "uid-a", 30, "4Gi")
+	claimB := testHAMiClaim(t, "uid-b", 30, "4Gi")
+
+	results := s.PrepareClaims(ctx, []*resourceapi.ResourceClaim{claimA, claimB})
+	require.ErrorContains(t, results["uid-b"].Err, "already allocated to different claim uid-a")
+	assert.NotContains(t, results["uid-a"].Err.Error(), "already allocated")
 }

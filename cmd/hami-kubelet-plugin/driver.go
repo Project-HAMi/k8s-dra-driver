@@ -311,32 +311,11 @@ func (d *driver) PrepareResourceClaims(ctx context.Context, claims []*resourceap
 		klog.V(6).Infof("Prepare called for: %v", ClaimsToStrings(claims))
 	}
 
-	results := make(map[types.UID]kubeletplugin.PrepareResult)
-
-	for _, claim := range claims {
-		results[claim.UID] = d.nodePrepareResource(ctx, claim)
+	results := make(map[types.UID]kubeletplugin.PrepareResult, len(claims))
+	if len(claims) == 0 {
+		return results, nil
 	}
 
-	return results, nil
-}
-
-func (d *driver) UnprepareResourceClaims(ctx context.Context, claimRefs []kubeletplugin.NamespacedObject) (map[types.UID]error, error) {
-	klog.V(6).Infof("Unprepare called for: %v", ClaimRefsToStrings(claimRefs))
-	results := make(map[types.UID]error)
-	for _, claimRef := range claimRefs {
-		results[claimRef.UID] = d.nodeUnprepareResource(ctx, claimRef)
-	}
-
-	return results, nil
-}
-
-func (d *driver) HandleError(ctx context.Context, err error, msg string) {
-	// For now we just follow the advice documented in the DRAPlugin API docs.
-	// See: https://pkg.go.dev/k8s.io/apimachinery/pkg/util/runtime#HandleErrorWithContext
-	runtime.HandleErrorWithContext(ctx, err, msg)
-}
-
-func (d *driver) nodePrepareResource(ctx context.Context, claim *resourceapi.ResourceClaim) kubeletplugin.PrepareResult {
 	// Instead of a global prepare/unprepare (PU) lock, we could rely on
 	// fine-grained checkpoint locking, which was proven to work correctly in
 	// case of DynamicMIG mode. However, out of caution, retain this global PU
@@ -345,63 +324,91 @@ func (d *driver) nodePrepareResource(ctx context.Context, claim *resourceapi.Res
 	t0 := time.Now()
 	release, err := d.pulock.Acquire(ctx, flock.WithTimeout(10*time.Second))
 	if err != nil {
-		return kubeletplugin.PrepareResult{
-			Err: fmt.Errorf("error acquiring prep/unprep lock: %w", err),
+		for _, claim := range claims {
+			results[claim.UID] = kubeletplugin.PrepareResult{Err: fmt.Errorf("error acquiring prep/unprep lock: %w", err)}
 		}
+		return results, nil
 	}
 	defer release()
 	klog.V(6).Infof("t_prep_lock_acq %.3f s", time.Since(t0).Seconds())
 
-	cs := ResourceClaimToString(claim)
 	tprep0 := time.Now()
-	devs, err := d.state.Prepare(ctx, claim)
-	klog.V(6).Infof("t_prep %.3f s (claim %s)", time.Since(tprep0).Seconds(), cs)
+	prepared := d.state.PrepareClaims(ctx, claims)
+	klog.V(6).Infof("t_prep %.3f s (%d claim(s))", time.Since(tprep0).Seconds(), len(claims))
 
-	if err != nil {
-		return kubeletplugin.PrepareResult{
-			Err: fmt.Errorf("error preparing devices for claim %s: %w", cs, err),
-		}
-	}
-
+	var publishErr error
 	if featuregates.Enabled(featuregates.PassthroughSupport) {
 		// Re-advertise updated resourceslice after preparing devices.
-		if err = d.publishResources(ctx, d.state.config); err != nil {
-			return kubeletplugin.PrepareResult{
-				Err: fmt.Errorf("error preparing devices for claim %v: %w", claim.UID, err),
-			}
-		}
+		publishErr = d.publishResources(ctx, d.state.config)
 	}
 
-	klog.Infof("Returning newly prepared devices for claim '%s': %v", cs, devs)
-	return kubeletplugin.PrepareResult{Devices: devs}
+	for _, claim := range claims {
+		cs := ResourceClaimToString(claim)
+		r := prepared[string(claim.UID)]
+		switch {
+		case r.Err != nil:
+			results[claim.UID] = kubeletplugin.PrepareResult{Err: fmt.Errorf("error preparing devices for claim %s: %w", cs, r.Err)}
+		case publishErr != nil:
+			results[claim.UID] = kubeletplugin.PrepareResult{Err: fmt.Errorf("error preparing devices for claim %v: %w", claim.UID, publishErr)}
+		default:
+			klog.Infof("Returning newly prepared devices for claim '%s': %v", cs, r.Devices)
+			results[claim.UID] = kubeletplugin.PrepareResult{Devices: r.Devices}
+		}
+	}
+	return results, nil
 }
 
-func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplugin.NamespacedObject) error {
+func (d *driver) UnprepareResourceClaims(ctx context.Context, claimRefs []kubeletplugin.NamespacedObject) (map[types.UID]error, error) {
+	klog.V(6).Infof("Unprepare called for: %v", ClaimRefsToStrings(claimRefs))
+	results := make(map[types.UID]error, len(claimRefs))
+	if len(claimRefs) == 0 {
+		return results, nil
+	}
+
 	t0 := time.Now()
 	release, err := d.pulock.Acquire(ctx, flock.WithTimeout(10*time.Second))
 	if err != nil {
-		return fmt.Errorf("error acquiring prep/unprep lock: %w", err)
+		for _, claimRef := range claimRefs {
+			results[claimRef.UID] = fmt.Errorf("error acquiring prep/unprep lock: %w", err)
+		}
+		return results, nil
 	}
 	defer release()
 	klog.V(6).Infof("t_unprep_lock_acq %.3f s", time.Since(t0).Seconds())
 
-	cs := claimRef.String()
 	tunprep0 := time.Now()
-	err = d.state.Unprepare(ctx, claimRef)
-	klog.V(6).Infof("t_unprep %.3f s (claim %s)", time.Since(tunprep0).Seconds(), cs)
+	errs := d.state.UnprepareClaims(ctx, claimRefs)
+	klog.V(6).Infof("t_unprep %.3f s (%d claim(s))", time.Since(tunprep0).Seconds(), len(claimRefs))
 
-	if err != nil {
-		return fmt.Errorf("error unpreparing devices for claim %v: %w", claimRef.String(), err)
-	}
-
+	var publishErr error
 	if featuregates.Enabled(featuregates.PassthroughSupport) {
 		// Re-advertise updated resourceslice after unpreparing devices.
-		if err = d.publishResources(ctx, d.state.config); err != nil {
-			return fmt.Errorf("error publishing resources: %w", err)
-		}
+		publishErr = d.publishResources(ctx, d.state.config)
 	}
 
-	return nil
+	for _, claimRef := range claimRefs {
+		switch err := errs[string(claimRef.UID)]; {
+		case err != nil:
+			results[claimRef.UID] = fmt.Errorf("error unpreparing devices for claim %v: %w", claimRef.String(), err)
+		case publishErr != nil:
+			results[claimRef.UID] = fmt.Errorf("error publishing resources: %w", publishErr)
+		default:
+			results[claimRef.UID] = nil
+		}
+	}
+	return results, nil
+}
+
+// nodeUnprepareResource unprepares one claim; used by the checkpoint cleanup.
+func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplugin.NamespacedObject) error {
+	results, _ := d.UnprepareResourceClaims(ctx, []kubeletplugin.NamespacedObject{claimRef})
+	return results[claimRef.UID]
+}
+
+func (d *driver) HandleError(ctx context.Context, err error, msg string) {
+	// For now we just follow the advice documented in the DRAPlugin API docs.
+	// See: https://pkg.go.dev/k8s.io/apimachinery/pkg/util/runtime#HandleErrorWithContext
+	runtime.HandleErrorWithContext(ctx, err, msg)
 }
 
 func (d *driver) publishResources(ctx context.Context, config *Config) error {
