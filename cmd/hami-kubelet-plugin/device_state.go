@@ -18,8 +18,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -29,7 +32,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 
 	"github.com/sirupsen/logrus"
@@ -67,8 +69,9 @@ type DeviceState struct {
 	// when announcing one ResourceSlice per physical GPU).
 	perGPUAllocatable PerGPUMinorAllocatableDevices
 
-	nvdevlib          *deviceLib
-	checkpointManager checkpointmanager.CheckpointManager
+	nvdevlib       *deviceLib
+	checkpointPath string
+	checkpoints    checkpointStore
 
 	// Checkpoint read/write lock, file-based for multi-process synchronization.
 	cplock *flock.Flock
@@ -151,11 +154,10 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		}
 	}
 
-	checkpointManager, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
+	checkpoints, err := newCheckpointStore(config.DriverPluginPath())
 	if err != nil {
-		return nil, fmt.Errorf("unable to create checkpoint manager: %v", err)
+		return nil, err
 	}
-
 	cpLockPath := filepath.Join(config.DriverPluginPath(), "cp.lock")
 
 	state := &DeviceState{
@@ -168,7 +170,8 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		perGPUAllocatable: perGPUAllocatable,
 		config:            config,
 		nvdevlib:          nvdevlib,
-		checkpointManager: checkpointManager,
+		checkpointPath:    filepath.Join(config.DriverPluginPath(), DriverPluginCheckpointFileBasename),
+		checkpoints:       checkpoints,
 		cplock:            flock.NewFlock(cpLockPath),
 	}
 	state.checkpointCleanupManager = NewCheckpointCleanupManager(state, config.clientsets.Resource)
@@ -189,23 +192,23 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 // the current boot. CDI specs and device configuration do not survive a node
 // reboot, so claims prepared before a reboot must be prepared again.
 func (s *DeviceState) initCheckpoint(ctx context.Context, currentBootID string) error {
-	checkpoints, err := s.checkpointManager.ListCheckpoints()
-	if err != nil {
-		return fmt.Errorf("unable to list checkpoints: %w", err)
+	_, err := os.Stat(s.checkpointPath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("unable to stat checkpoint: %w", err)
 	}
 
-	if slices.Contains(checkpoints, DriverPluginCheckpointFileBasename) {
+	if err == nil {
 		cp, err := s.getCheckpoint(ctx)
 		if err != nil {
 			return fmt.Errorf("unable to get checkpoint: %w", err)
 		}
-		switch storedBootID := cp.GetNodeBootID(); storedBootID {
+		switch storedBootID := cp.NodeBootID; storedBootID {
 		case currentBootID:
 			return nil
 		case "":
 			klog.V(4).Info("The existing checkpoint file does not contain a boot ID, injecting current boot ID")
-			if err := s.updateCheckpoint(ctx, func(cp *Checkpoint) {
-				cp.V2.NodeBootID = currentBootID
+			if err := s.updateCheckpoint(ctx, func(cp *CheckpointState) {
+				cp.NodeBootID = currentBootID
 			}); err != nil {
 				return fmt.Errorf("unable to update checkpoint: %w", err)
 			}
@@ -215,7 +218,7 @@ func (s *DeviceState) initCheckpoint(ctx context.Context, currentBootID string) 
 		}
 	}
 
-	if err := s.createCheckpoint(ctx, &Checkpoint{V2: &CheckpointV2{NodeBootID: currentBootID}}); err != nil {
+	if err := s.createCheckpoint(ctx, &CheckpointState{NodeBootID: currentBootID}); err != nil {
 		return fmt.Errorf("unable to create fresh checkpoint: %w", err)
 	}
 	return nil
@@ -240,7 +243,7 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	// checkpoint with 'PrepareStarted'. Otherwise, we effectively mark a
 	// perfectly prepared claim as only partially prepared, which may have
 	// negative side effects during Unprepare().
-	preparedClaim, exists := cp.V2.PreparedClaims[claimUID]
+	preparedClaim, exists := cp.PreparedClaims[claimUID]
 	if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareCompleted {
 		// Make this a noop. Associated device(s) has/ave been prepared by us.
 		// Prepare() must be idempotent, as it may be invoked more than once per
@@ -273,8 +276,8 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	}
 
 	tucp0 := time.Now()
-	err = s.updateCheckpoint(ctx, func(cp *Checkpoint) {
-		cp.V2.PreparedClaims[claimUID] = PreparedClaim{
+	err = s.updateCheckpoint(ctx, func(cp *CheckpointState) {
+		cp.PreparedClaims[claimUID] = PreparedClaim{
 			CheckpointState: ClaimCheckpointStatePrepareStarted,
 			Status:          claim.Status,
 			Name:            claim.Name,
@@ -313,8 +316,8 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	klog.V(7).Infof("t_prep_ccsf %.3f s", time.Since(tccsf0).Seconds())
 
 	tucp20 := time.Now()
-	err = s.updateCheckpoint(ctx, func(cp *Checkpoint) {
-		cp.V2.PreparedClaims[claimUID] = PreparedClaim{
+	err = s.updateCheckpoint(ctx, func(cp *CheckpointState) {
+		cp.PreparedClaims[claimUID] = PreparedClaim{
 			CheckpointState: ClaimCheckpointStatePrepareCompleted,
 			Status:          claim.Status,
 			PreparedDevices: preparedDevices,
@@ -392,8 +395,8 @@ func (s *DeviceState) DestroyUnknownMIGDevices(ctx context.Context) {
 	// down MIG devices that correspond to claims in a PrepareStarted limbo
 	// state -- that can only be correct when there are no overlapping
 	// NodePrepareResources() executions.
-	filtered := make(PreparedClaimsByUIDV2)
-	for uid, claim := range cp.V2.PreparedClaims {
+	filtered := make(PreparedClaimsByUID)
+	for uid, claim := range cp.PreparedClaims {
 		if claim.CheckpointState == ClaimCheckpointStatePrepareCompleted {
 			filtered[uid] = claim
 		}
@@ -428,7 +431,7 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 	}
 
 	claimUID := string(claimRef.UID)
-	pc, exists := checkpoint.V2.PreparedClaims[claimUID]
+	pc, exists := checkpoint.PreparedClaims[claimUID]
 	if !exists {
 		// Not an error: if this claim UID is not in the checkpoint then this
 		// device was never prepared or has already been unprepared (assume that
@@ -525,7 +528,7 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 // server) or for a claim that is not stale but that _we_ are currently
 // preparing. In both cases, the `checkpoint` data is fresh enough; there is no
 // other entity that currently legitimately owns the device represented in `pc`.
-func (s *DeviceState) unpreparePartiallyPrepairedClaim(cuid string, pc PreparedClaim, checkpoint *Checkpoint) error {
+func (s *DeviceState) unpreparePartiallyPrepairedClaim(cuid string, pc PreparedClaim, checkpoint *CheckpointState) error {
 	if s.hamiCoreManager != nil {
 		// The manager is created only when HAMiCoreSupport is enabled.
 		// Prepare may have created the cache directory before a later step
@@ -541,8 +544,8 @@ func (s *DeviceState) unpreparePartiallyPrepairedClaim(cuid string, pc PreparedC
 	// When DynamicMIG is enabled, try to identify an orphaned MIG device
 	// corresponding to `pc`. To that end, inspect which currently (completely)
 	// prepared claims use which devices.
-	completedClaims := make(PreparedClaimsByUIDV2)
-	for cuid, c := range checkpoint.V2.PreparedClaims {
+	completedClaims := make(PreparedClaimsByUID)
+	for cuid, c := range checkpoint.PreparedClaims {
 		if c.CheckpointState == ClaimCheckpointStatePrepareCompleted {
 			completedClaims[cuid] = c
 		}
@@ -568,7 +571,7 @@ func (s *DeviceState) unpreparePartiallyPrepairedClaim(cuid string, pc PreparedC
 	return nil
 }
 
-func (s *DeviceState) createCheckpoint(ctx context.Context, cp *Checkpoint) error {
+func (s *DeviceState) createCheckpoint(ctx context.Context, cp *CheckpointState) error {
 	klog.V(6).Info("acquire cplock (create cp)")
 	release, err := s.cplock.Acquire(ctx, flock.WithTimeout(10*time.Second))
 	if err != nil {
@@ -576,12 +579,12 @@ func (s *DeviceState) createCheckpoint(ctx context.Context, cp *Checkpoint) erro
 	}
 	defer release()
 	klog.V(7).Info("acquired cplock (createCheckpoint)")
-	err = s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp)
+	err = s.checkpoints.Write(checkpointStateToAPI(cp))
 	klog.V(7).Info("create cp: done")
 	return err
 }
 
-func (s *DeviceState) getCheckpoint(ctx context.Context) (*Checkpoint, error) {
+func (s *DeviceState) getCheckpoint(ctx context.Context) (*CheckpointState, error) {
 	klog.V(7).Info("acquire cplock (getCheckpoint)")
 	release, err := s.cplock.Acquire(ctx, flock.WithTimeout(10*time.Second))
 	if err != nil {
@@ -590,13 +593,13 @@ func (s *DeviceState) getCheckpoint(ctx context.Context) (*Checkpoint, error) {
 	defer release()
 	klog.V(7).Info("acquired cplock (getCheckpoint)")
 
-	checkpoint := &Checkpoint{}
-	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFileBasename, checkpoint); err != nil {
+	checkpoint, err := s.checkpoints.Read()
+	if err != nil {
 		return nil, err
 	}
 
 	klog.V(7).Info("checkpoint read")
-	return checkpoint.ToLatestVersion(), nil
+	return checkpointStateFromAPI(checkpoint), nil
 }
 
 // Read checkpoint from store, perform mutation, and write checkpoint back. Any
@@ -605,7 +608,7 @@ func (s *DeviceState) getCheckpoint(ctx context.Context) (*Checkpoint, error) {
 // certain that multiple read-mutate-write actions never overlap. Currently,
 // this is also ensured by the global PU lock -- but this inner lock is
 // explicit, tested, and can replace the global PU lock if desired.
-func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*Checkpoint)) error {
+func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*CheckpointState)) error {
 	tucp0 := time.Now()
 	klog.V(7).Info("acquire cplock (updateCheckpoint)")
 	release, err := s.cplock.Acquire(ctx, flock.WithTimeout(10*time.Second))
@@ -615,18 +618,17 @@ func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*Checkpo
 	defer release()
 	klog.V(7).Info("acquired cplock (updateCheckpoint)")
 
-	checkpoint := &Checkpoint{}
-	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFileBasename, checkpoint); err != nil {
+	checkpoint, err := s.checkpoints.Read()
+	if err != nil {
 		return fmt.Errorf("updateCheckpoint: unable to get checkpoint: %w", err)
 	}
 
-	// Potentially migrate to newest version. This also creates an empty
-	// `PreparedClaims` map if that field is so far `nil` (so that insertion is
-	// always safe). This is also called in the getCheckpoint() helper.
-	cp := checkpoint.ToLatestVersion()
+	// The converted state always has a non-nil `PreparedClaims` map, so
+	// insertion is safe.
+	cp := checkpointStateFromAPI(checkpoint)
 	mutate(cp)
 
-	err = s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp)
+	err = s.checkpoints.Write(checkpointStateToAPI(cp))
 	if err != nil {
 		return fmt.Errorf("unable to create checkpoint: %w", err)
 	}
@@ -635,8 +637,8 @@ func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*Checkpo
 }
 
 func (s *DeviceState) deleteClaimFromCheckpoint(ctx context.Context, claimRef kubeletplugin.NamespacedObject) error {
-	err := s.updateCheckpoint(ctx, func(cp *Checkpoint) {
-		delete(cp.V2.PreparedClaims, string(claimRef.UID))
+	err := s.updateCheckpoint(ctx, func(cp *CheckpointState) {
+		delete(cp.PreparedClaims, string(claimRef.UID))
 	})
 	if err != nil {
 		return fmt.Errorf("unable to update checkpoint: %w", err)
@@ -1225,7 +1227,7 @@ func (s *DeviceState) requestedNonAdminDevices(claim *resourceapi.ResourceClaim)
 
 // validateNoOverlappingPreparedDevices checks whether the given claim requests any device that is
 // already allocated (non-admin) to a different claim that has completed preparation.
-func (s *DeviceState) validateNoOverlappingPreparedDevices(checkpoint *Checkpoint, claim *resourceapi.ResourceClaim) error {
+func (s *DeviceState) validateNoOverlappingPreparedDevices(checkpoint *CheckpointState, claim *resourceapi.ResourceClaim) error {
 	claimUID := string(claim.UID)
 
 	// Get the set of requested non-admin devices for the current claim.
@@ -1234,7 +1236,7 @@ func (s *DeviceState) validateNoOverlappingPreparedDevices(checkpoint *Checkpoin
 		return nil
 	}
 
-	for existingClaimUID, pc := range checkpoint.V2.PreparedClaims {
+	for existingClaimUID, pc := range checkpoint.PreparedClaims {
 		// Skip the current claim.
 		if existingClaimUID == claimUID {
 			continue

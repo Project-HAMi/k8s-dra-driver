@@ -1030,7 +1030,7 @@ func TestUnpreparePartialHAMiBeforeCUDAInitialization(t *testing.T) {
 		CheckpointState: ClaimCheckpointStatePrepareStarted,
 		Status:          resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{}},
 	}
-	require.NoError(t, state.unpreparePartiallyPrepairedClaim("claim-uid", partial, (&Checkpoint{}).ToLatestVersion()))
+	require.NoError(t, state.unpreparePartiallyPrepairedClaim("claim-uid", partial, newCheckpointState()))
 	require.NoDirExists(t, directory)
 }
 

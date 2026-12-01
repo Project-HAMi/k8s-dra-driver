@@ -133,7 +133,7 @@ func newTestPrepareDeviceState(t *testing.T, claims ...*resourceapi.ResourceClai
 	s.cdi = cdi
 	s.hamiCoreManager = manager
 	s.allocatable = AllocatableDevices{gpu.CanonicalName(): gpu}
-	require.NoError(t, s.createCheckpoint(context.Background(), &Checkpoint{V2: &CheckpointV2{NodeBootID: testBootID}}))
+	require.NoError(t, s.createCheckpoint(context.Background(), &CheckpointState{NodeBootID: testBootID}))
 	return s
 }
 
@@ -270,7 +270,7 @@ func TestHAMiPrepareWritesCDISpec(t *testing.T) {
 
 	cp, err := s.getCheckpoint(ctx)
 	require.NoError(t, err)
-	require.Equal(t, ClaimCheckpointStatePrepareCompleted, cp.V2.PreparedClaims["uid-a"].CheckpointState)
+	require.Equal(t, ClaimCheckpointStatePrepareCompleted, cp.PreparedClaims["uid-a"].CheckpointState)
 }
 
 func TestHAMiPrepareSharesDeviceAcrossClaims(t *testing.T) {
@@ -352,8 +352,8 @@ func TestHAMiPrepareResumesStartedClaim(t *testing.T) {
 	ctx := context.Background()
 	claim := testHAMiClaim(t, "uid-a", 30, "4Gi")
 	s := newTestPrepareDeviceState(t, claim)
-	require.NoError(t, s.updateCheckpoint(ctx, func(cp *Checkpoint) {
-		cp.V2.PreparedClaims["uid-a"] = PreparedClaim{
+	require.NoError(t, s.updateCheckpoint(ctx, func(cp *CheckpointState) {
+		cp.PreparedClaims["uid-a"] = PreparedClaim{
 			CheckpointState: ClaimCheckpointStatePrepareStarted,
 			Status:          claim.Status,
 			Name:            claim.Name,
@@ -366,7 +366,7 @@ func TestHAMiPrepareResumesStartedClaim(t *testing.T) {
 
 	cp, err := s.getCheckpoint(ctx)
 	require.NoError(t, err)
-	require.Equal(t, ClaimCheckpointStatePrepareCompleted, cp.V2.PreparedClaims["uid-a"].CheckpointState)
+	require.Equal(t, ClaimCheckpointStatePrepareCompleted, cp.PreparedClaims["uid-a"].CheckpointState)
 	require.FileExists(t, claimSpecPath(s, "uid-a"))
 }
 
@@ -391,7 +391,7 @@ func TestHAMiUnprepareRemovesClaimState(t *testing.T) {
 			uid := string(claim.UID)
 			cp, err := s.getCheckpoint(ctx)
 			require.NoError(t, err)
-			require.Equal(t, ClaimCheckpointStatePrepareCompleted, cp.V2.PreparedClaims[uid].CheckpointState)
+			require.Equal(t, ClaimCheckpointStatePrepareCompleted, cp.PreparedClaims[uid].CheckpointState)
 			edits := claimDeviceEdits(t, s, uid)
 			const cacheEnv = "CUDA_DEVICE_MEMORY_SHARED_CACHE="
 			index := slices.IndexFunc(edits.Env, func(env string) bool { return strings.HasPrefix(env, cacheEnv) })
@@ -410,7 +410,7 @@ func TestHAMiUnprepareRemovesClaimState(t *testing.T) {
 			require.NoFileExists(t, claimSpecPath(s, uid))
 			cp, err = s.getCheckpoint(ctx)
 			require.NoError(t, err)
-			require.NotContains(t, cp.V2.PreparedClaims, uid)
+			require.NotContains(t, cp.PreparedClaims, uid)
 
 			// The kubelet may repeat Unprepare.
 			require.NoError(t, s.Unprepare(ctx, ref))

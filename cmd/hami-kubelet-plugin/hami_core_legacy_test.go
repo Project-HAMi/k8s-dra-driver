@@ -97,9 +97,9 @@ func TestLegacyClaimDirectoryPreservedUntilUnprepare(t *testing.T) {
 	completed.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{Resource: "pods", Name: pod.Name, UID: pod.UID}}
 	// Model an upgrade from a checkpoint without a boot ID. Neither boot-ID
 	// migration nor same-boot restart may delete caches of running workloads.
-	require.NoError(t, s.createCheckpoint(ctx, &Checkpoint{V2: &CheckpointV2{
+	require.NoError(t, s.createCheckpoint(ctx, &CheckpointState{
 		PreparedClaims: PreparedClaimsByUID{testClaimUID: completed},
-	}}))
+	}))
 	claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "claim", UID: testClaimUID}}
 	for range 2 {
 		require.NoError(t, s.initCheckpoint(ctx, testBootID))
@@ -128,7 +128,7 @@ func TestLegacyClaimDirectoryPreservedUntilUnprepare(t *testing.T) {
 	require.NoDirExists(t, legacy)
 	cp, err := s.getCheckpoint(ctx)
 	require.NoError(t, err)
-	require.NotContains(t, cp.V2.PreparedClaims, testClaimUID)
+	require.NotContains(t, cp.PreparedClaims, testClaimUID)
 }
 
 func TestLegacyClaimCleanupFailureCanRetry(t *testing.T) {
@@ -145,16 +145,16 @@ func TestLegacyClaimCleanupFailureCanRetry(t *testing.T) {
 	s := legacyCleanupTestState(t, root)
 	completed := completedHAMiClaim()
 	completed.PreparedDevices[0].Devices[0].HAMiGpu.Info = &HAMiGpuInfo{}
-	require.NoError(t, s.createCheckpoint(ctx, &Checkpoint{V2: &CheckpointV2{
+	require.NoError(t, s.createCheckpoint(ctx, &CheckpointState{
 		NodeBootID: testBootID, PreparedClaims: PreparedClaimsByUID{testClaimUID: completed},
-	}}))
+	}))
 	spec := filepath.Join(s.cdi.cdiRoot, cdiapi.GenerateTransientSpecName(cdiVendor, cdiClaimClass, testClaimUID)+".yaml")
 	require.NoError(t, os.WriteFile(spec, []byte("existing CDI spec"), 0600))
 	ref := kubeletplugin.NamespacedObject{UID: types.UID(testClaimUID)}
 	require.ErrorContains(t, s.Unprepare(ctx, ref), "legacy claim cache directory")
 	cp, err := s.getCheckpoint(ctx)
 	require.NoError(t, err)
-	require.Equal(t, completed, cp.V2.PreparedClaims[testClaimUID])
+	require.Equal(t, completed, cp.PreparedClaims[testClaimUID])
 	require.FileExists(t, spec, "failed cleanup must not remove the CDI spec")
 	require.FileExists(t, marker, "failed legacy cleanup must not erase current ownership")
 
@@ -169,7 +169,7 @@ func TestLegacyClaimCleanupFailureCanRetry(t *testing.T) {
 	require.NoFileExists(t, spec)
 	cp, err = s.getCheckpoint(ctx)
 	require.NoError(t, err)
-	require.NotContains(t, cp.V2.PreparedClaims, testClaimUID)
+	require.NotContains(t, cp.PreparedClaims, testClaimUID)
 }
 
 func TestUnprepareLegacyRejectsUnsafeClaimUID(t *testing.T) {

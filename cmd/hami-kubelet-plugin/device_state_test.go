@@ -25,7 +25,6 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 
 	"github.com/NVIDIA/k8s-dra-driver-gpu/pkg/flock"
 )
@@ -39,11 +38,12 @@ const (
 
 func newTestDeviceState(t *testing.T) *DeviceState {
 	dir := t.TempDir()
-	cm, err := checkpointmanager.NewCheckpointManager(dir)
+	checkpoints, err := newCheckpointStore(dir)
 	require.NoError(t, err)
 	return &DeviceState{
-		checkpointManager: cm,
-		cplock:            flock.NewFlock(filepath.Join(dir, "cp.lock")),
+		checkpointPath: filepath.Join(dir, DriverPluginCheckpointFileBasename),
+		checkpoints:    checkpoints,
+		cplock:         flock.NewFlock(filepath.Join(dir, "cp.lock")),
 	}
 }
 
@@ -68,7 +68,7 @@ func completedHAMiClaim() PreparedClaim {
 func TestInitCheckpoint(t *testing.T) {
 	tests := []struct {
 		name       string
-		existing   *CheckpointV2
+		existing   *CheckpointState
 		wantClaims bool
 	}{
 		{
@@ -76,17 +76,17 @@ func TestInitCheckpoint(t *testing.T) {
 		},
 		{
 			name:       "same boot keeps prepared claims",
-			existing:   &CheckpointV2{NodeBootID: testBootID},
+			existing:   &CheckpointState{NodeBootID: testBootID},
 			wantClaims: true,
 		},
 		{
 			name:       "legacy checkpoint without boot ID keeps prepared claims",
-			existing:   &CheckpointV2{},
+			existing:   &CheckpointState{},
 			wantClaims: true,
 		},
 		{
 			name:     "reboot discards prepared claims",
-			existing: &CheckpointV2{NodeBootID: testPreviousBootID},
+			existing: &CheckpointState{NodeBootID: testPreviousBootID},
 		},
 	}
 
@@ -96,15 +96,15 @@ func TestInitCheckpoint(t *testing.T) {
 			s := newTestDeviceState(t)
 			if tt.existing != nil {
 				tt.existing.PreparedClaims = PreparedClaimsByUID{testClaimUID: completedHAMiClaim()}
-				require.NoError(t, s.createCheckpoint(ctx, &Checkpoint{V2: tt.existing}))
+				require.NoError(t, s.createCheckpoint(ctx, tt.existing))
 			}
 
 			require.NoError(t, s.initCheckpoint(ctx, testBootID))
 
 			cp, err := s.getCheckpoint(ctx)
 			require.NoError(t, err)
-			require.Equal(t, testBootID, cp.GetNodeBootID())
-			_, exists := cp.V2.PreparedClaims[testClaimUID]
+			require.Equal(t, testBootID, cp.NodeBootID)
+			_, exists := cp.PreparedClaims[testClaimUID]
 			require.Equal(t, tt.wantClaims, exists)
 		})
 	}
@@ -113,10 +113,10 @@ func TestInitCheckpoint(t *testing.T) {
 func TestPrepareReturnsCompletedHAMiClaim(t *testing.T) {
 	ctx := context.Background()
 	s := newTestDeviceState(t)
-	require.NoError(t, s.createCheckpoint(ctx, &Checkpoint{V2: &CheckpointV2{
+	require.NoError(t, s.createCheckpoint(ctx, &CheckpointState{
 		NodeBootID:     testBootID,
 		PreparedClaims: PreparedClaimsByUID{testClaimUID: completedHAMiClaim()},
-	}}))
+	}))
 
 	claim := &resourceapi.ResourceClaim{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "claim", UID: testClaimUID},
