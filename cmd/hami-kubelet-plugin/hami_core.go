@@ -291,11 +291,22 @@ func (m *HAMiCoreManager) Stop() {
 func (m *HAMiCoreManager) getConsumableCapacityMap(claim *resourceapi.ResourceClaim) map[string]map[resourceapi.QualifiedName]resource.Quantity {
 	resMap := map[string]map[resourceapi.QualifiedName]resource.Quantity{}
 	for _, result := range claim.Status.Allocation.Devices.Results {
+		if result.Driver != DriverName {
+			continue
+		}
 		devName := result.Device
 		if _, exists := resMap[devName]; !exists {
 			resMap[devName] = map[resourceapi.QualifiedName]resource.Quantity{}
 		}
-		maps.Copy(resMap[devName], result.ConsumedCapacity)
+		// A shareable device holds one result per request; the limit is the sum.
+		for name, quantity := range result.ConsumedCapacity {
+			if consumed, ok := resMap[devName][name]; ok {
+				consumed.Add(quantity)
+				resMap[devName][name] = consumed
+			} else {
+				resMap[devName][name] = quantity.DeepCopy()
+			}
+		}
 	}
 	return resMap
 }

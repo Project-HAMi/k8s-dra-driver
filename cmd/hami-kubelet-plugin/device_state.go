@@ -788,8 +788,15 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		preparedDeviceGroup := PreparedDeviceGroup{
 			ConfigState: *preparedDeviceGroupConfigState[c],
 		}
+		// A shareable device may be allocated to several requests of the
+		// claim. Report it once, with every request it serves.
+		reported := map[string]*kubeletplugin.Device{}
 
 		for _, result := range results {
+			if device, ok := reported[result.Device]; ok {
+				device.Requests = append(device.Requests, result.Request)
+				continue
+			}
 			cdiDevices := []string{}
 			// The claim-specific CDI spec (of kind `k8s.gpu.nvidia.com/claim`)
 			// has not yet been generated. But we already know the name of a
@@ -804,6 +811,7 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 				DeviceName:   result.Device,
 				CDIDeviceIDs: cdiDevices,
 			}
+			reported[result.Device] = device
 
 			adev := s.allocatable[result.Device]
 			var preparedDevice PreparedDevice
