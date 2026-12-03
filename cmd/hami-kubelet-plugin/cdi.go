@@ -1,18 +1,18 @@
 /*
- * Copyright (c) 2022-2023, NVIDIA CORPORATION.  All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+Copyright The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package main
 
@@ -37,8 +37,8 @@ import (
 	cdiparser "tags.cncf.io/container-device-interface/pkg/parser"
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
 
-	//"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
-	"github.com/Project-HAMi/k8s-dra-driver/pkg/common"
+	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
 )
 
 const (
@@ -53,6 +53,7 @@ type CDIHandler struct {
 	nvml              nvml.Interface
 	nvdevice          nvdevice.Interface
 	nvcdiClaim        nvcdi.Interface
+	vfiocdi           *vfioCDIHandler
 	driverRoot        string
 	devRoot           string
 	targetDriverRoot  string
@@ -108,21 +109,6 @@ func NewCDIHandler(opts ...cdiOption) (*CDIHandler, error) {
 	return h, nil
 }
 
-func (cdi *CDIHandler) writeSpec(spec spec.Interface, specName string) error {
-	// Transform the spec to make it aware that it is running inside a container.
-	err := transformroot.New(
-		transformroot.WithRoot(cdi.driverRoot),
-		transformroot.WithTargetRoot(cdi.targetDriverRoot),
-		transformroot.WithRelativeTo("host"),
-	).Transform(spec.Raw())
-	if err != nil {
-		return fmt.Errorf("failed to transform driver root in CDI spec: %w", err)
-	}
-
-	klog.V(7).Infof("Write CDI spec: %s", specName)
-	return spec.Save(filepath.Join(cdi.cdiRoot, specName+".yaml"))
-}
-
 func (cdi *CDIHandler) GetCommonEditsCached() (*cdiapi.ContainerEdits, error) {
 	key := "commonEdits"
 	if v, ok := cdi.specCache.Get(key); ok {
@@ -172,7 +158,7 @@ func (cdi *CDIHandler) GetDeviceSpecsByUUIDCached(uuid string) ([]cdispec.Device
 
 	t0 := time.Now()
 	devs, err := cdi.nvcdiClaim.GetDeviceSpecsByID(uuid)
-	klog.V(1).Infof("GetDeviceSpecsByID() called for %s, t_cdi_get_device_specs_by_id %.3f s", uuid, time.Since(t0).Seconds())
+	klog.V(6).Infof("GetDeviceSpecsByID() called for %s, t_cdi_get_device_specs_by_id %.3f s", uuid, time.Since(t0).Seconds())
 	if err != nil {
 		return nil, err
 	}
@@ -215,17 +201,6 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 
 			var dspec cdispec.Device
 
-			if dev.Type() == HAMiGpuDeviceType {
-				uuid = dev.HAMiGpu.Info.UUID
-				// Get (copy of) cached CDI spec (is safe to be mutated below,
-				// w/o compromising cache).
-				dspecsgpu, err := cdi.GetDeviceSpecsByUUIDCached(uuid)
-				if err != nil {
-					return fmt.Errorf("unable to get device spec for %s: %w", dname, err)
-				}
-				dspec = dspecsgpu[0]
-			}
-
 			if dev.Type() == GpuDeviceType {
 				uuid = dev.Gpu.Info.UUID
 				// Get (copy of) cached CDI spec (is safe to be mutated below,
@@ -238,17 +213,15 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 			}
 
 			if dev.Type() == VfioDeviceType {
-				// For now, just overwrite commonEdits (potentially multiple
-				// times with the same data). Can we also use
-				// `cdi.nvcdiDevice.GetCommonEdits()` here (wasn't done in the
-				// original vfio PR)? Also: assume that all devices in
-				// `preparedDevices` are vfio devices; a mixture isn't supported
-				// by the current business logic and leads to unexpected
-				// behavior.
-				commonEdits = GetVfioCommonCDIContainerEdits()
-				dspec = cdispec.Device{
-					ContainerEdits: *GetVfioCDIContainerEdits(dev.Vfio.Info).ContainerEdits,
+				castConfig, ok := group.ConfigState.Config.(*configapi.VfioDeviceConfig)
+				if !ok {
+					return fmt.Errorf("received invalid config type for the vfio device")
 				}
+				dspecsvfio, err := cdi.vfiocdi.GetDeviceSpecsByPCIBusID(dev.Vfio.Info.PciBusID, castConfig.Iommu.ShouldPreferIommuFD())
+				if err != nil {
+					return fmt.Errorf("failed to get CDI container edits for vfio device: %w", err)
+				}
+				dspec = dspecsvfio[0]
 			}
 
 			if dev.Type() == PreparedMigDeviceType {
@@ -257,7 +230,7 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 				// generated further below. One reason for doing things this way
 				// is that `nvcdiDevice.GetDeviceSpecsByID(MIG_UUID)` may yield
 				// an incomplete spec for MIG devices, see
-				// https://github.com/NVIDIA/k8s-dra-driver-gpu/issues/787.
+				// https://sigs.k8s.io/dra-driver-nvidia-gpu/issues/787.
 				uuid = dev.Mig.Concrete.ParentUUID
 				// Get (copy of) cached device spec (is safe to be mutated below,
 				// w/o compromising cache).
@@ -282,11 +255,28 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 			// If there are edits passed as part of the device config state (set
 			// on the group), add them to the spec for this device.
 			if group.ConfigState.containerEdits != nil {
-				deviceEdits := &cdiapi.ContainerEdits{
-					ContainerEdits: &dspec.ContainerEdits,
+				var isVfioDeviceConfigType bool
+				if group.ConfigState.Config != nil {
+					// If claim requests vfio devices, we assume that all vfio
+					// device requests use the same config. We also assume that
+					// other device types are not requested in the same claim.
+					// With that, we expect to only encounter this codepath once
+					// and override the common edits that's initialized with nvcdi specs.
+					_, isVfioDeviceConfigType = group.ConfigState.Config.(*configapi.VfioDeviceConfig)
+					if isVfioDeviceConfigType {
+						commonEdits = group.ConfigState.containerEdits
+					}
 				}
-				deviceEdits = deviceEdits.Append(group.ConfigState.containerEdits)
-				dspec.ContainerEdits = *deviceEdits.ContainerEdits
+
+				// Only non-vfio devices require the group config state to be applied to
+				// the device cdi spec.
+				if !isVfioDeviceConfigType {
+					deviceEdits := &cdiapi.ContainerEdits{
+						ContainerEdits: &dspec.ContainerEdits,
+					}
+					deviceEdits = deviceEdits.Append(group.ConfigState.containerEdits)
+					dspec.ContainerEdits = *deviceEdits.ContainerEdits
+				}
 			}
 			klog.V(7).Infof("Number of device nodes about to inject for device %s: %d", dname, len(dspec.ContainerEdits.DeviceNodes))
 			deviceSpecs = append(deviceSpecs, dspec)
@@ -367,4 +357,20 @@ func (cdi *CDIHandler) GetDevNodesForMigDevice(mlt *MigLiveTuple) ([]*cdispec.De
 
 	devnodes := []*cdispec.DeviceNode{giCapsInfo.CDICharDevNode(), ciCapsInfo.CDICharDevNode()}
 	return devnodes, nil
+}
+
+// Write CDI spec to the filesystem.
+func (cdi *CDIHandler) writeSpec(spec spec.Interface, specName string) error {
+	// Transform the spec to make it aware that it is running inside a container.
+	err := transformroot.New(
+		transformroot.WithRoot(cdi.driverRoot),
+		transformroot.WithTargetRoot(cdi.targetDriverRoot),
+		transformroot.WithRelativeTo("host"),
+	).Transform(spec.Raw())
+	if err != nil {
+		return fmt.Errorf("failed to transform driver root in CDI spec: %w", err)
+	}
+
+	klog.V(7).Infof("Write CDI spec: %s", specName)
+	return spec.Save(filepath.Join(cdi.cdiRoot, specName+".yaml"))
 }

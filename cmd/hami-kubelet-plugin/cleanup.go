@@ -1,19 +1,18 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+Copyright The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package main
 
@@ -168,7 +167,7 @@ func (m *CheckpointCleanupManager) unprepareIfStale(ctx context.Context, cpuid s
 	// A transient error during API server lookup. No explicit retry required.
 	// The next periodic cleanup invocation will implicitly retry.
 	if err != nil {
-		klog.Infof("Checkpointed RC cleanup: skip for checkpointed claim %s: getClaimByName failed (retry later): %s", cpuid, err)
+		klog.V(1).Infof("Checkpointed RC cleanup: skip for checkpointed claim %s: getClaimByName failed (retry later): %s", cpuid, err)
 		return
 	}
 
@@ -209,7 +208,7 @@ func (m *CheckpointCleanupManager) unprepare(ctx context.Context, uid string, cl
 		return
 	}
 
-	klog.Infof("Checkpointed RC cleanup: unprepared stale claim: %s", claimRef.String())
+	klog.V(1).Infof("Checkpointed RC cleanup: unprepared stale claim: %s", claimRef.String())
 }
 
 // getClaimByName() attempts to fetch a ResourceClaim object directly from the

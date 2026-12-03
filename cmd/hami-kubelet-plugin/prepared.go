@@ -1,18 +1,18 @@
 /*
- * Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package main
 
@@ -32,8 +32,6 @@ type PreparedDeviceList []PreparedDevice
 type PreparedDevices []*PreparedDeviceGroup
 
 type PreparedDevice struct {
-	// Represents a HAMi-Core injected GPU.
-	HAMiGpu *PreparedHAMiGpu `json:"hami-gpu"`
 	// Represents a prepared full GPU.
 	Gpu *PreparedGpu `json:"gpu"`
 	// Represents a prepared MIG device, regardless of whether this was created
@@ -43,8 +41,8 @@ type PreparedDevice struct {
 }
 
 type PreparedGpu struct {
-	Info   *GpuInfo              `json:"info"`
-	Device *kubeletplugin.Device `json:"device"`
+	Info   *GpuInfo            `json:"info"`
+	Device *CheckpointedDevice `json:"device"`
 }
 
 type PreparedMigDevice struct {
@@ -52,13 +50,13 @@ type PreparedMigDevice struct {
 	// Note that this is either created via the 'static MIG' flow or the
 	// 'dynamic MIG' flow -- in any case, it represents a MIG device that
 	// currently exists (incarnated, concrete).
-	Concrete *MigLiveTuple         `json:"concrete"`
-	Device   *kubeletplugin.Device `json:"device"`
+	Concrete *MigLiveTuple       `json:"concrete"`
+	Device   *CheckpointedDevice `json:"device"`
 }
 
 type PreparedVfioDevice struct {
-	Info   *VfioDeviceInfo       `json:"info"`
-	Device *kubeletplugin.Device `json:"device"`
+	Info   *VfioDeviceInfo     `json:"info"`
+	Device *CheckpointedDevice `json:"device"`
 }
 
 type PreparedDeviceGroup struct {
@@ -67,9 +65,6 @@ type PreparedDeviceGroup struct {
 }
 
 func (d PreparedDevice) Type() string {
-	if d.HAMiGpu != nil {
-		return HAMiGpuDeviceType
-	}
 	if d.Gpu != nil {
 		return GpuDeviceType
 	}
@@ -84,14 +79,12 @@ func (d PreparedDevice) Type() string {
 
 func (d *PreparedDevice) CanonicalName() string {
 	switch d.Type() {
-	case HAMiGpuDeviceType:
-		return d.HAMiGpu.Info.CanonicalName()
 	case GpuDeviceType:
-		return d.Gpu.Info.CanonicalName()
+		return d.Gpu.Device.DeviceName
 	case PreparedMigDeviceType:
 		return d.Mig.Device.DeviceName
 	case VfioDeviceType:
-		return d.Vfio.Info.CanonicalName()
+		return d.Vfio.Device.DeviceName
 	}
 	panic("unexpected type for AllocatableDevice")
 }
@@ -147,14 +140,12 @@ func (g *PreparedDeviceGroup) GetDevices() []kubeletplugin.Device {
 	var devices []kubeletplugin.Device
 	for _, device := range g.Devices {
 		switch device.Type() {
-		case HAMiGpuDeviceType:
-			devices = append(devices, *device.HAMiGpu.Device)
 		case GpuDeviceType:
-			devices = append(devices, *device.Gpu.Device)
+			devices = append(devices, kubeletplugin.Device(*device.Gpu.Device))
 		case PreparedMigDeviceType:
-			devices = append(devices, *device.Mig.Device)
+			devices = append(devices, kubeletplugin.Device(*device.Mig.Device))
 		case VfioDeviceType:
-			devices = append(devices, *device.Vfio.Device)
+			devices = append(devices, kubeletplugin.Device(*device.Vfio.Device))
 		}
 	}
 	return devices
@@ -163,12 +154,7 @@ func (g *PreparedDeviceGroup) GetDevices() []kubeletplugin.Device {
 func (g *PreparedDeviceGroup) GetDeviceNames() []DeviceName {
 	var names []DeviceName
 	for _, device := range g.Devices {
-		switch device.Type() {
-		case GpuDeviceType:
-			names = append(names, device.Gpu.Info.CanonicalName())
-		case PreparedMigDeviceType:
-			names = append(names, device.Mig.Device.DeviceName)
-		}
+		names = append(names, device.CanonicalName())
 	}
 	return names
 }
