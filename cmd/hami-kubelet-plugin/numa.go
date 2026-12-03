@@ -23,7 +23,7 @@ import (
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 	"k8s.io/klog/v2"
 
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
 const sysfsRootEnvvar = "NVIDIA_DRA_SYSFS_ROOT"

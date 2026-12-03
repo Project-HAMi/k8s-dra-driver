@@ -28,11 +28,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
-
-	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
 func TestUnprepareLegacyClaimDirectory(t *testing.T) {
@@ -102,7 +99,13 @@ func TestLegacyClaimDirectoryPreservedUntilUnprepare(t *testing.T) {
 	}}))
 	claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "claim", UID: testClaimUID}}
 	for range 2 {
-		require.NoError(t, s.initCheckpoint(ctx, testBootID))
+		// A plugin restart stamps a legacy checkpoint with the current boot ID,
+		// as NewDeviceState does.
+		require.NoError(t, s.updateCheckpoint(ctx, func(cp *Checkpoint) {
+			if cp.GetNodeBootID() == "" {
+				cp.V2.NodeBootID = testBootID
+			}
+		}))
 		cleanup := NewCheckpointCleanupManager(s, nil)
 		cleanup.cleanup(ctx) // completed claims must not be startup-GC candidates
 		devices, err := s.Prepare(ctx, claim)
@@ -188,7 +191,7 @@ func TestUnprepareLegacyRejectsUnsafeClaimUID(t *testing.T) {
 
 func legacyCleanupTestState(t *testing.T, root string) *DeviceState {
 	t.Helper()
-	featuregatetesting.SetFeatureGateDuringTest(t, featuregates.FeatureGates(), featuregates.HAMiCoreSupport, true)
+	setHAMiCoreForTest(t, true)
 	s := newTestDeviceState(t)
 	s.hamiCoreManager = &HAMiCoreManager{containerHookPath: root}
 	s.cdi = &CDIHandler{cdiRoot: t.TempDir()}

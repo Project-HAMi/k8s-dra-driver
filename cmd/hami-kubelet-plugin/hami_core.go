@@ -36,13 +36,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
-	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
@@ -56,6 +56,15 @@ const bytesPerMiB = 1 << 20
 // TODO: Implements a String method for HAMIGpuInfo
 type HAMiGpuInfo struct {
 	GpuInfo
+}
+
+// memory returns the GPU memory in bytes. getGpuInfo guarantees that it is
+// known when HAMiCoreSupport is enabled, from NVML or the configured fallback.
+func (d *HAMiGpuInfo) memory() uint64 {
+	if d.memoryBytes == nil {
+		return 0
+	}
+	return *d.memoryBytes
 }
 
 func (d *HAMiGpuInfo) CanonicalName() string {
@@ -96,7 +105,7 @@ func (d *HAMiGpuInfo) GetDevice() resourceapi.Device {
 				VersionValue: ptr.To(semver.MustParse(d.cudaDriverVersion).String()),
 			},
 			"pcieBusID": {
-				StringValue: &d.pcieBusID,
+				StringValue: &d.pciBusID,
 			},
 		},
 		Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
@@ -112,12 +121,12 @@ func (d *HAMiGpuInfo) GetDevice() resourceapi.Device {
 				},
 			},
 			"memory": {
-				Value: *resource.NewQuantity(int64(d.memoryBytes), resource.BinarySI),
+				Value: *resource.NewQuantity(int64(d.memory()), resource.BinarySI),
 				RequestPolicy: &resourceapi.CapacityRequestPolicy{
-					Default: resource.NewQuantity(int64(d.memoryBytes), resource.BinarySI),
+					Default: resource.NewQuantity(int64(d.memory()), resource.BinarySI),
 					ValidRange: &resourceapi.CapacityRequestPolicyRange{
 						Min:  resource.NewQuantity(bytesPerMiB, resource.BinarySI),
-						Max:  resource.NewQuantity(int64(d.memoryBytes), resource.BinarySI),
+						Max:  resource.NewQuantity(int64(d.memory()), resource.BinarySI),
 						Step: resource.NewQuantity(bytesPerMiB, resource.BinarySI),
 					},
 				},
@@ -133,26 +142,7 @@ func (d *HAMiGpuInfo) GetDevice() resourceapi.Device {
 
 // For nvlib.go
 func (l deviceLib) wrapHAMiCoreGpu(parentDev *AllocatableDevice) *AllocatableDevice {
-	hamiGpuInfo := &HAMiGpuInfo{
-		GpuInfo: GpuInfo{
-			UUID:                  parentDev.Gpu.UUID,
-			nvmlIndex:             parentDev.Gpu.nvmlIndex,
-			minor:                 parentDev.Gpu.minor,
-			migEnabled:            parentDev.Gpu.migEnabled,
-			memoryBytes:           parentDev.Gpu.memoryBytes,
-			productName:           parentDev.Gpu.productName,
-			brand:                 parentDev.Gpu.brand,
-			architecture:          parentDev.Gpu.architecture,
-			cudaComputeCapability: parentDev.Gpu.cudaComputeCapability,
-			driverVersion:         parentDev.Gpu.driverVersion,
-			cudaDriverVersion:     parentDev.Gpu.cudaDriverVersion,
-			pcieBusID:             parentDev.Gpu.pcieBusID,
-			pcieRootAttr:          parentDev.Gpu.pcieRootAttr,
-			migProfiles:           parentDev.Gpu.migProfiles,
-			addressingMode:        parentDev.Gpu.addressingMode,
-			health:                parentDev.Gpu.health,
-		},
-	}
+	hamiGpuInfo := &HAMiGpuInfo{GpuInfo: *parentDev.Gpu}
 	parentDev.HAMiGpu = hamiGpuInfo
 	parentDev.Gpu = nil
 	return parentDev
@@ -160,8 +150,8 @@ func (l deviceLib) wrapHAMiCoreGpu(parentDev *AllocatableDevice) *AllocatableDev
 
 // For prepared.go
 type PreparedHAMiGpu struct {
-	Info   *HAMiGpuInfo          `json:"info"`
-	Device *kubeletplugin.Device `json:"device"`
+	Info   *HAMiGpuInfo        `json:"info"`
+	Device *CheckpointedDevice `json:"device"`
 }
 
 func (l PreparedDeviceList) HAMiGpus() PreparedDeviceList {
@@ -185,6 +175,44 @@ func (l PreparedDeviceList) HAMiGpuUUIDs() []string {
 
 func (g *PreparedDeviceGroup) HAMIGpuUUIDs() []string {
 	return g.Devices.HAMiGpus().UUIDs()
+}
+
+// For device_state.go
+
+// mergeHAMiGpuGroups moves the claim's HAMi GPUs into one config group. Each
+// group gets its own HAMi-Core edits, which number the GPUs from zero, so GPUs
+// split across groups would reuse limit indices. The merged configs differ
+// only in sharing settings, and HAMiCoreSupport excludes the features that
+// apply them. The group holding the smallest device name is kept, so the
+// result does not depend on map order.
+func mergeHAMiGpuGroups(configResultsMap map[runtime.Object][]*resourceapi.DeviceRequestAllocationResult, allocatable *PerGPUAllocatableDevices) {
+	isHAMiGpu := func(r *resourceapi.DeviceRequestAllocationResult) bool {
+		dev := allocatable.GetAllocatableDevice(r.Device)
+		return dev != nil && dev.Type() == HAMiGpuDeviceType
+	}
+	firstDevice := func(results []*resourceapi.DeviceRequestAllocationResult) string {
+		return slices.MinFunc(results, func(a, b *resourceapi.DeviceRequestAllocationResult) int {
+			return cmp.Compare(a.Device, b.Device)
+		}).Device
+	}
+
+	var groups []runtime.Object
+	for c, results := range configResultsMap {
+		if slices.ContainsFunc(results, isHAMiGpu) {
+			groups = append(groups, c)
+		}
+	}
+	if len(groups) < 2 {
+		return
+	}
+	slices.SortFunc(groups, func(a, b runtime.Object) int {
+		return cmp.Compare(firstDevice(configResultsMap[a]), firstDevice(configResultsMap[b]))
+	})
+	target := groups[0]
+	for _, c := range groups[1:] {
+		configResultsMap[target] = append(configResultsMap[target], configResultsMap[c]...)
+		delete(configResultsMap, c)
+	}
 }
 
 // hookPath is the hook tree as addressed inside containers: inside this
@@ -483,7 +511,7 @@ func (m *HAMiCoreManager) GetCDIContainerEdits(ctx context.Context, claim *resou
 		capNameSMLimit := resourceapi.QualifiedName("cores")
 		capNameMemoryLimit := resourceapi.QualifiedName("memory")
 		SMLimitEnv := fmt.Sprintf("CUDA_DEVICE_SM_LIMIT_%d=%s", idx, "60")
-		memoryLimit := strconv.FormatUint(dev.HAMiGpu.memoryBytes/bytesPerMiB, 10) + "m"
+		memoryLimit := strconv.FormatUint(dev.HAMiGpu.memory()/bytesPerMiB, 10) + "m"
 		MemoryLimitEnv := fmt.Sprintf("CUDA_DEVICE_MEMORY_LIMIT_%d=%s", idx, memoryLimit)
 		// TODO: Loop in a map getting from HAMiCoreManager
 		if _, ok := devCapMap[name]; ok {

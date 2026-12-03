@@ -45,6 +45,9 @@ import (
 var featureGateEmulationVersion = version.MajorMinor(1, 37)
 
 const (
+	// HAMiCoreSupport allows HAMi-Core to be mounted into containers for GPU device sharing
+	HAMiCoreSupport featuregate.Feature = "HAMiCoreSupport"
+
 	// TimeSlicingSettings allows timeslicing settings to be customized.
 	TimeSlicingSettings featuregate.Feature = "TimeSlicingSettings"
 
@@ -114,6 +117,13 @@ const (
 // defaultFeatureGates contains the default settings for all project-specific feature gates.
 // These will be registered with the standard Kubernetes feature gate system.
 var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
+	HAMiCoreSupport: {
+		{
+			Default:    true,
+			PreRelease: featuregate.Alpha,
+			Version:    version.MajorMinor(0, 2),
+		},
+	},
 	TimeSlicingSettings: {
 		{
 			Default:    false,
@@ -158,7 +168,7 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 	},
 	ComputeDomainCliques: {
 		{
-			Default:    true,
+			Default:    false,
 			PreRelease: featuregate.Beta,
 			Version:    version.MajorMinor(0, 3),
 		},
@@ -250,6 +260,30 @@ func newFeatureGates(version *version.Version) featuregate.MutableVersionedFeatu
 // ValidateFeatureGates validates feature gate dependencies and returns an error if
 // any dependencies are not satisfied.
 func ValidateFeatureGates() error {
+	// HAMiCoreSupport requirements
+	if Enabled(HAMiCoreSupport) {
+		if Enabled(TimeSlicingSettings) {
+			return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", HAMiCoreSupport, TimeSlicingSettings)
+		}
+		if Enabled(MPSSupport) {
+			return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", HAMiCoreSupport, MPSSupport)
+		}
+		if Enabled(PassthroughSupport) {
+			return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", HAMiCoreSupport, PassthroughSupport)
+		}
+		if Enabled(DynamicMIG) {
+			return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", HAMiCoreSupport, DynamicMIG)
+		}
+		if Enabled(ComputeDomainCliques) {
+			return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", HAMiCoreSupport, ComputeDomainCliques)
+		}
+		if Enabled(ConsumableShares) {
+			return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", HAMiCoreSupport, ConsumableShares)
+		}
+		if Enabled(FabricManagerPartitioning) {
+			return fmt.Errorf("feature gate %s is currently mutually exclusive with %s", HAMiCoreSupport, FabricManagerPartitioning)
+		}
+	}
 	// ComputeDomainCliques requires IMEXDaemonsWithDNSNames
 	if Enabled(ComputeDomainCliques) && !Enabled(IMEXDaemonsWithDNSNames) {
 		return fmt.Errorf("feature gate %s requires %s to also be enabled", ComputeDomainCliques, IMEXDaemonsWithDNSNames)

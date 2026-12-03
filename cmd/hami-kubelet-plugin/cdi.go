@@ -38,7 +38,8 @@ import (
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
-	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
+
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/common"
 )
 
 const (
@@ -200,6 +201,17 @@ func (cdi *CDIHandler) CreateClaimSpecFile(claimUID string, preparedDevices Prep
 			dname := fmt.Sprintf("%s-%s", claimUID, dev.CanonicalName())
 
 			var dspec cdispec.Device
+
+			if dev.Type() == HAMiGpuDeviceType {
+				uuid = dev.HAMiGpu.Info.UUID
+				// Get (copy of) cached CDI spec (is safe to be mutated below,
+				// w/o compromising cache).
+				dspecsgpu, err := cdi.GetDeviceSpecsByUUIDCached(uuid)
+				if err != nil {
+					return fmt.Errorf("unable to get device spec for %s: %w", dname, err)
+				}
+				dspec = dspecsgpu[0]
+			}
 
 			if dev.Type() == GpuDeviceType {
 				uuid = dev.Gpu.Info.UUID

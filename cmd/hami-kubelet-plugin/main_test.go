@@ -21,7 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
 func TestValidateCLIFlagsConsumableShares(t *testing.T) {

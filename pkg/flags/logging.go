@@ -24,7 +24,7 @@ import (
 
 	_ "k8s.io/component-base/logs/json/register" // for JSON log output support
 
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
 type LoggingConfig struct {

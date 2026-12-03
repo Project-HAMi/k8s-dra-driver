@@ -45,12 +45,13 @@ import (
 	"github.com/sirupsen/logrus"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
-	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/bootid"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/fabricmanager"
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 	drametrics "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/metrics"
+
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/common"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
 type OpaqueDeviceConfig struct {
@@ -69,6 +70,7 @@ type DeviceConfigState struct {
 type DeviceState struct {
 	sync.Mutex
 	cdi                      *CDIHandler
+	hamiCoreManager          *HAMiCoreManager
 	tsManager                *TimeSlicingManager
 	mpsManager               *MpsManager
 	vfioPciManager           *VfioPciManager
@@ -129,7 +131,7 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 	klog.Infof("Using devRoot=%v", devRoot)
 
 	hostRoot := root(config.flags.hostRoot)
-	nvdevlib, err := newDeviceLib(containerDriverRoot, hostRoot)
+	nvdevlib, err := newDeviceLib(containerDriverRoot, hostRoot, config.deviceMemoryBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create device library: %w", err)
 	}
@@ -177,12 +179,22 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		for _, dev := range devices {
 			if dev.Gpu != nil {
 				fullGPUuuids = append(fullGPUuuids, dev.Gpu.UUID)
+			} else if dev.HAMiGpu != nil {
+				fullGPUuuids = append(fullGPUuuids, dev.HAMiGpu.UUID)
 			}
 		}
 	}
 
 	klog.V(2).Infof("Warming up CDI device spec cache for GPUs %v", fullGPUuuids)
 	cdi.WarmupDevSpecCache(fullGPUuuids)
+
+	var hamiCoreManager *HAMiCoreManager
+	if featuregates.Enabled(featuregates.HAMiCoreSupport) {
+		hamiCoreManager = NewHAMiCoreManager(nvdevlib, config.flags.hostHookPath, config.clientsets.Core, config.flags.nodeName)
+		if err := hamiCoreManager.waitForPodCacheSyncAtStartup(ctx); err != nil {
+			return nil, fmt.Errorf("wait for HAMi-Core Pod cache sync: %w", err)
+		}
+	}
 
 	var tsManager *TimeSlicingManager
 	if featuregates.Enabled(featuregates.TimeSlicingSettings) {
@@ -216,6 +228,7 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 
 	state := &DeviceState{
 		cdi:               cdi,
+		hamiCoreManager:   hamiCoreManager,
 		tsManager:         tsManager,
 		mpsManager:        mpsManager,
 		vfioPciManager:    vfioPciManager,
@@ -328,8 +341,11 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	// To prevent this, we check whether any device requested in the incoming claim has already been prepared
 	// and fail the request if so (unless the prior preparation was performed with admin access).
 	// More details: https://github.com/kubernetes/kubernetes/pull/136269
-	if err := s.validateNoOverlappingPreparedDevices(cp, claim); err != nil {
-		return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
+	// HAMi devices are shared across claims by design.
+	if !featuregates.Enabled(featuregates.HAMiCoreSupport) {
+		if err := s.validateNoOverlappingPreparedDevices(cp, claim); err != nil {
+			return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
+		}
 	}
 
 	// Relevant for DynamicMIG: a previous preparation attempt for the same
@@ -620,6 +636,14 @@ func (s *DeviceState) rollbackPartiallyPreparedClaim(ctx context.Context, cuid s
 // when the Prepare() call failed or did not finish and we want to clean up the
 // `PrepareStarted` claim.
 func (s *DeviceState) unpreparePartiallyPreparedClaim(ctx context.Context, cuid string, pc PreparedClaim, checkpoint *Checkpoint) error {
+	if s.hamiCoreManager != nil {
+		// The manager is created only when HAMiCoreSupport is enabled.
+		// Prepare may have created the cache directory before a later step
+		// failed. Ownership markers allow cleanup even without CUDA or a
+		// completed device checkpoint.
+		return s.hamiCoreManager.Unprepare(cuid, nil)
+	}
+
 	allocDevsForClaim := s.getAllocatableDevicesForClaim(cuid, pc)
 
 	// Attempt rollback of MIG devices if DynamicMIG is enabled.
@@ -930,7 +954,7 @@ func (s *DeviceState) validateAdminAccessRequest(claim *resourceapi.ResourceClai
 		}
 		adminRequests[r.Request] = struct{}{}
 		device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
-		if device != nil && device.Type() != GpuDeviceType {
+		if device != nil && device.Type() != GpuDeviceType && device.Type() != HAMiGpuDeviceType {
 			return fmt.Errorf("claim %s requests admin access on a non-full-GPU device, which is not supported", ResourceClaimToString(claim))
 		}
 	}
@@ -989,11 +1013,10 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		}
 	}
 
-	// Normalize, validate, and apply all configs associated with devices that
-	// need to be prepared. Track device group configs generated from applying the
-	// config to the set of device allocation results.
-	preparedDeviceGroupConfigState := make(map[runtime.Object]*DeviceConfigState)
-	for c, results := range configResultsMap {
+	// Normalize and validate all configs associated with devices that need to
+	// be prepared.
+	validatedConfigs := make(map[runtime.Object]configapi.Interface)
+	for c := range configResultsMap {
 		// Cast the opaque config to a configapi.Interface type
 		var config configapi.Interface
 		switch castConfig := c.(type) {
@@ -1017,10 +1040,22 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 			return nil, fmt.Errorf("error validating GPU config: %w", err)
 		}
 
+		validatedConfigs[c] = config
+	}
+
+	if featuregates.Enabled(featuregates.HAMiCoreSupport) {
+		mergeHAMiGpuGroups(configResultsMap, s.perGPUAllocatable)
+	}
+
+	// Apply all configs associated with devices that need to be prepared. Track
+	// device group configs generated from applying the config to the set of
+	// device allocation results.
+	preparedDeviceGroupConfigState := make(map[runtime.Object]*DeviceConfigState)
+	for c, results := range configResultsMap {
 		// Apply the config to the list of results associated with it. If this
 		// applies to a DynamicMIG device then at this point the device has not
 		// yet been created (i.e., the UUID of the MIG device is not yet known).
-		configState, err := s.applyConfig(ctx, config, claim, results, cp)
+		configState, err := s.applyConfig(ctx, validatedConfigs[c], claim, results, cp)
 		if err != nil {
 			return nil, fmt.Errorf("error applying config: %w", err)
 		}
@@ -1036,8 +1071,15 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		preparedDeviceGroup := PreparedDeviceGroup{
 			ConfigState: *preparedDeviceGroupConfigState[c],
 		}
+		// A shareable device may be allocated to several requests of the
+		// claim. Report it once, with every request it serves.
+		reported := map[string]*CheckpointedDevice{}
 
 		for _, result := range results {
+			if device, ok := reported[result.Device]; ok {
+				device.Requests = append(device.Requests, result.Request)
+				continue
+			}
 			cdiDevices := []string{}
 			allocatableDevice := s.perGPUAllocatable.GetAllocatableDevice(result.Device)
 			if allocatableDevice == nil {
@@ -1056,6 +1098,7 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 				DeviceName:   result.Device,
 				CDIDeviceIDs: cdiDevices,
 			}
+			reported[result.Device] = device
 
 			// KEP-5304: Add device metadata to the prepared devices.
 			if featuregates.Enabled(featuregates.DeviceMetadata) {
@@ -1073,6 +1116,11 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 			var preparedDevice PreparedDevice
 
 			switch allocatableDevice.Type() {
+			case HAMiGpuDeviceType:
+				preparedDevice.HAMiGpu = &PreparedHAMiGpu{
+					Info:   allocatableDevice.HAMiGpu,
+					Device: device,
+				}
 			case GpuDeviceType:
 				preparedDevice.Gpu = &PreparedGpu{
 					Info:   allocatableDevice.Gpu,
@@ -1141,6 +1189,8 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 		// TODOMIG: do this after MPS/TimeSlicing primitive teardown?
 		for _, device := range group.Devices {
 			switch device.Type() {
+			case HAMiGpuDeviceType:
+				klog.V(4).Infof("Unprepare: HAMi-Core GPU: clean up temporary files for HAMi-Core (GPU %s)", device.HAMiGpu.Info.String())
 			case GpuDeviceType:
 				klog.V(4).Infof("Unprepare: regular GPU: noop (GPU %s)", device.Gpu.Info.String())
 			case PreparedMigDeviceType:
@@ -1166,6 +1216,13 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 				} else {
 					klog.V(4).Infof("Unprepare: static MIG: noop (MIG %s)", device.Mig.Concrete.MigUUID)
 				}
+			}
+		}
+
+		if featuregates.Enabled(featuregates.HAMiCoreSupport) {
+			err := s.hamiCoreManager.Unprepare(claimUID, group.Devices.HAMiGpus())
+			if err != nil {
+				return fmt.Errorf("error cleanup hami devices: %w", err)
 			}
 		}
 
@@ -1306,6 +1363,14 @@ func (s *DeviceState) applySharingConfig(ctx context.Context, config configapi.S
 
 	// Declare a device group state object to populate.
 	var configState DeviceConfigState
+
+	if featuregates.Enabled(featuregates.HAMiCoreSupport) {
+		var err error
+		configState.containerEdits, err = s.hamiCoreManager.GetCDIContainerEdits(ctx, claim, requestedDevices)
+		if err != nil {
+			return nil, fmt.Errorf("error configuring HAMi-Core claim %s: %w", claim.UID, err)
+		}
+	}
 
 	// Apply time-slicing settings (if available and feature gate enabled).
 	if featuregates.Enabled(featuregates.TimeSlicingSettings) && config.IsTimeSlicing() {
@@ -1761,7 +1826,7 @@ func getDeviceConfigsWithDefaults(rawConfigs []resourceapi.DeviceAllocationConfi
 func validateDeviceConfigType(c runtime.Object, dev *AllocatableDevice, result *resourceapi.DeviceRequestAllocationResult) error {
 	switch c.(type) {
 	case *configapi.GpuConfig:
-		if dev.Type() != GpuDeviceType {
+		if dev.Type() != GpuDeviceType && dev.Type() != HAMiGpuDeviceType {
 			return fmt.Errorf("cannot apply GpuConfig to device %q of type %q (request: %v)", result.Device, dev.Type(), result.Request)
 		}
 	case *configapi.MigDeviceConfig:
@@ -1779,7 +1844,7 @@ func validateDeviceConfigType(c runtime.Object, dev *AllocatableDevice, result *
 func matchesDeviceType(c runtime.Object, dev *AllocatableDevice) bool {
 	switch c.(type) {
 	case *configapi.GpuConfig:
-		return dev.Type() == GpuDeviceType
+		return dev.Type() == GpuDeviceType || dev.Type() == HAMiGpuDeviceType
 	case *configapi.MigDeviceConfig:
 		return dev.IsStaticOrDynMigDevice()
 	case *configapi.VfioDeviceConfig:

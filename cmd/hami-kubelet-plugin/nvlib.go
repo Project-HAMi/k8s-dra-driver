@@ -16,8 +16,27 @@ limitations under the License.
 
 package main
 
+/*
+#cgo LDFLAGS: -ldl
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+
+// nvmlAddressingModeAvailable returns 1 if nvmlDeviceGetAddressingMode is
+// present in the already-loaded libnvidia-ml, 0 otherwise.
+// This avoids a hard crash on older drivers (< 575.x) that do not export
+// the symbol, which would otherwise be triggered the first time go-nvml's
+// CGo wrapper calls it.
+static int nvmlAddressingModeAvailable() {
+    void *sym = dlsym(RTLD_DEFAULT, "nvmlDeviceGetAddressingMode");
+    return sym != NULL ? 1 : 0;
+}
+*/
+import "C"
+
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,12 +55,13 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
 type GPUMinor = int
 
 type deviceLib struct {
+	deviceMemoryBytes uint64
 	nvdev.Interface
 	nvmllib           nvml.Interface
 	nvpci             nvpci.Interface
@@ -56,7 +76,7 @@ type deviceLib struct {
 	devhandleByUUID   map[string]nvml.Device
 }
 
-func newDeviceLib(driverRoot root, hostRoot root) (*deviceLib, error) {
+func newDeviceLib(driverRoot root, hostRoot root, deviceMemoryBytes uint64) (*deviceLib, error) {
 	driverLibraryPath, err := driverRoot.getDriverLibraryPath()
 	if err != nil {
 		return nil, fmt.Errorf("failed to locate driver libraries: %w", err)
@@ -83,6 +103,7 @@ func newDeviceLib(driverRoot root, hostRoot root) (*deviceLib, error) {
 	)
 
 	d := deviceLib{
+		deviceMemoryBytes: deviceMemoryBytes,
 		Interface:         nvdev.New(nvmllib),
 		nvmllib:           nvmllib,
 		driverLibraryPath: driverLibraryPath,
@@ -232,6 +253,10 @@ func (l deviceLib) GetPerGpuAllocatableDevices(indices ...int) (*PerGPUAllocatab
 		thisGPUAllocatable := make(AllocatableDevices)
 
 		gpuInfo, err := l.getGpuInfo(i, d)
+		if errors.Is(err, errDeviceMemoryUnavailable) {
+			klog.Warningf("Skipping GPU %d: %v", i, err)
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("error getting info for GPU %v: %w", i, err)
 		}
@@ -243,6 +268,15 @@ func (l deviceLib) GetPerGpuAllocatableDevices(indices ...int) (*PerGPUAllocatab
 		// Store gpuInfo object for later re-use (lookup by UUID).
 		l.gpuInfosByUUID[gpuInfo.UUID] = gpuInfo
 		l.gpuUUIDbyPCIBusID[gpuInfo.pciBusID] = gpuInfo.UUID
+
+		if featuregates.Enabled(featuregates.HAMiCoreSupport) {
+			hamiDev := l.wrapHAMiCoreGpu(parentdev)
+			thisGPUAllocatable[hamiDev.CanonicalName()] = hamiDev
+			if err := perGPUAllocatable.AddGPUAllocatables(gpuInfo.pciBusID, thisGPUAllocatable); err != nil {
+				return fmt.Errorf("error adding allocatables for PCI bus ID %q: %w", gpuInfo.pciBusID, err)
+			}
+			return nil
+		}
 
 		if featuregates.Enabled(featuregates.DynamicMIG) {
 			dynamicMIGCapable, err := isDynamicMIGCapable(gpuInfo, d)
@@ -496,6 +530,12 @@ func (l deviceLib) getGpuInfo(index int, device nvdev.Device) (*GpuInfo, error) 
 	case nvml.SUCCESS:
 		memoryBytes = &(memory.Total)
 	case nvml.ERROR_NOT_SUPPORTED:
+		if featuregates.Enabled(featuregates.HAMiCoreSupport) {
+			if memoryBytes, err = l.hamiMemoryFallback(index, uuid, migEnabled, ret); err != nil {
+				return nil, err
+			}
+			break
+		}
 		memoryBytes = nil
 		klog.Warningf("ignoring %v for getting memory info for device %d", ret, index)
 	default:
@@ -538,11 +578,15 @@ func (l deviceLib) getGpuInfo(index int, device nvdev.Device) (*GpuInfo, error) 
 	//   - ATS  (Address Translation Service)
 	//   - None (Supported by the platform but currently inactive)
 	//   - ""   (Not supported by the platform)
+	// nvmlDeviceGetAddressingMode was introduced after driver 570.x; skip on
+	// older drivers to avoid a dynamic-linker crash at first call.
 	var addressingMode *string
-	if mode, err := device.GetAddressingModeAsString(); err != nil {
-		return nil, fmt.Errorf("error getting addressing mode for device %d: %w", index, err)
-	} else if mode != "" {
-		addressingMode = &mode
+	if C.nvmlAddressingModeAvailable() != 0 {
+		if mode, err := device.GetAddressingModeAsString(); err != nil {
+			klog.Warningf("error getting addressing mode for device %d, continuing without attribute: %v", index, err)
+		} else if mode != "" {
+			addressingMode = &mode
+		}
 	}
 
 	var pciBusIDAttr *deviceattribute.DeviceAttribute
@@ -620,6 +664,7 @@ func (l deviceLib) getGpuInfo(index int, device nvdev.Device) (*GpuInfo, error) 
 
 	gpuInfo := &GpuInfo{
 		UUID:                  uuid,
+		nvmlIndex:             index,
 		minor:                 minor,
 		migCapable:            migCapable,
 		migEnabled:            migEnabled,

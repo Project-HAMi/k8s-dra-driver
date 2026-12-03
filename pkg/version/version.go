@@ -19,6 +19,7 @@ package version
 var (
 	version   string
 	nvversion string
+	gitCommit string
 )
 
 func Version() string {
@@ -27,4 +28,13 @@ func Version() string {
 
 func NVVesion() string {
 	return nvversion
+}
+
+// GetGitCommit returns the git commit the binary was built from, or "unknown"
+// when it was not set at link time.
+func GetGitCommit() string {
+	if gitCommit != "" {
+		return gitCommit
+	}
+	return "unknown"
 }

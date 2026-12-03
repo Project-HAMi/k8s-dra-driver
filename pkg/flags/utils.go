@@ -24,8 +24,8 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/utils/dump"
 
-	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/info"
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
+	info "github.com/Project-HAMi/k8s-dra-driver/pkg/version"
 )
 
 func pflagToCLI(flag *pflag.Flag, category string) cli.Flag {

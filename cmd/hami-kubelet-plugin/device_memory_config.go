@@ -18,18 +18,38 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 )
 
 const deviceMemoryAnnotation = "hami.io/default-device-memory"
+
+var errDeviceMemoryUnavailable = errors.New("device memory unavailable")
+
+// hamiMemoryFallback returns the memory to publish for a HAMi GPU whose memory
+// NVML does not report (for example GB10). HAMi GPUs publish a memory
+// capacity, so the GPU cannot be announced without a configured budget. A GPU
+// in MIG mode cannot use the budget and is skipped.
+func (l deviceLib) hamiMemoryFallback(index int, uuid string, migEnabled bool, ret nvml.Return) (*uint64, error) {
+	if l.deviceMemoryBytes == 0 {
+		return nil, fmt.Errorf("error getting memory info for device %d: %w", index, ret)
+	}
+	if migEnabled {
+		return nil, fmt.Errorf("GPU %d (%s): %w (NVML=%v fallbackBytes=%d migEnabled=%t)", index, uuid, errDeviceMemoryUnavailable, ret, l.deviceMemoryBytes, migEnabled)
+	}
+	fallback := l.deviceMemoryBytes
+	klog.Warningf("Using HAMi-Core memory fallback for GPU %d (%s): NVML=%v effectiveBytes=%d", index, uuid, ret, fallback)
+	return &fallback, nil
+}
 
 type deviceMemoryBudget struct {
 	parsed resource.Quantity

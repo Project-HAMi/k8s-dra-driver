@@ -522,13 +522,35 @@ func TestValidateFeatureGates(t *testing.T) {
 			expectError: false,
 			description: "should be valid when both FabricManagerPartitioning and PassthroughSupport are enabled",
 		},
+		{
+			name:        "Only HAMiCoreSupport enabled",
+			fgMap:       map[featuregate.Feature]bool{HAMiCoreSupport: true},
+			expectError: false,
+			description: "should be valid when only HAMiCoreSupport is enabled",
+		},
+	}
+	for _, other := range []featuregate.Feature{TimeSlicingSettings, MPSSupport, PassthroughSupport, DynamicMIG, ComputeDomainCliques, ConsumableShares, FabricManagerPartitioning} {
+		tests = append(tests, struct {
+			name         string
+			fgMap        map[featuregate.Feature]bool
+			expectError  bool
+			errorMessage string
+			description  string
+		}{
+			name:         "HAMiCoreSupport enabled with " + string(other),
+			fgMap:        map[featuregate.Feature]bool{HAMiCoreSupport: true, other: true, IMEXDaemonsWithDNSNames: true},
+			expectError:  true,
+			errorMessage: "feature gate HAMiCoreSupport is currently mutually exclusive with " + string(other),
+			description:  "should fail when HAMiCoreSupport is combined with " + string(other),
+		})
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create feature gates with test configuration
 			fg := newFeatureGates(TestVersion)
-			fgMap := make(map[string]bool)
+			// HAMiCoreSupport is enabled by default; upstream cases expect it off.
+			fgMap := map[string]bool{string(HAMiCoreSupport): false}
 			for feature, state := range tt.fgMap {
 				fgMap[string(feature)] = state
 			}

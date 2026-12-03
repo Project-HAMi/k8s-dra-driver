@@ -37,9 +37,10 @@ import (
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/klog/v2"
 
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 	drametrics "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/metrics"
+
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
 // DriverPrepUprepFlockPath is the path to a lock file used to make sure
@@ -339,6 +340,10 @@ func (d *driver) Shutdown() error {
 	}
 
 	d.wg.Wait()
+
+	if d.state.hamiCoreManager != nil {
+		d.state.hamiCoreManager.Stop()
+	}
 
 	if err := d.state.checkpointCleanupManager.Stop(); err != nil {
 		return fmt.Errorf("error stopping CheckpointCleanupManager: %w", err)

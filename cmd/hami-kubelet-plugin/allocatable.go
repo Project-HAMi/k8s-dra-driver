@@ -24,7 +24,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/klog/v2"
 
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
 // The device name is the canonical device name announced by us a DRA
@@ -46,6 +46,7 @@ type PerGPUAllocatableDevices struct {
 
 // AllocatableDevice represents an individual device that can be allocated.
 type AllocatableDevice struct {
+	HAMiGpu    *HAMiGpuInfo
 	Gpu        *GpuInfo
 	MigDynamic *MigSpec
 	MigStatic  *MigDeviceInfo
@@ -58,6 +59,9 @@ type AllocatableDevice struct {
 }
 
 func (d AllocatableDevice) Type() string {
+	if d.HAMiGpu != nil {
+		return HAMiGpuDeviceType
+	}
 	if d.Gpu != nil {
 		return GpuDeviceType
 	}
@@ -84,6 +88,8 @@ func (d AllocatableDevice) IsStaticOrDynMigDevice() bool {
 
 func (d *AllocatableDevice) CanonicalName() string {
 	switch d.Type() {
+	case HAMiGpuDeviceType:
+		return d.HAMiGpu.CanonicalName()
 	case GpuDeviceType:
 		return d.Gpu.CanonicalName()
 	case MigStaticDeviceType:
@@ -98,6 +104,10 @@ func (d *AllocatableDevice) CanonicalName() string {
 
 func (d *AllocatableDevice) GetDevice(config *Config) resourceapi.Device {
 	switch d.Type() {
+	case HAMiGpuDeviceType:
+		// HAMi GPUs publish their own cores and memory capacities, so
+		// consumable shares do not apply.
+		return d.HAMiGpu.GetDevice()
 	case GpuDeviceType:
 		dev := d.Gpu.GetDevice()
 		applyConsumableShares(&dev, config)
@@ -122,6 +132,9 @@ func (d *AllocatableDevice) GetDevice(config *Config) resourceapi.Device {
 // actualization -- hence, the idea of `AllocatableDevices` implementing
 // UUIDProvider is brittle.
 func (d AllocatableDevice) UUID() string {
+	if d.HAMiGpu != nil {
+		return d.HAMiGpu.UUID
+	}
 	if d.Gpu != nil {
 		return d.Gpu.UUID
 	}
@@ -144,6 +157,8 @@ func (d AllocatableDevice) UUID() string {
 
 func (d *AllocatableDevice) GetGPUPCIBusID() string {
 	switch d.Type() {
+	case HAMiGpuDeviceType:
+		return d.HAMiGpu.pciBusID
 	case GpuDeviceType:
 		return d.Gpu.pciBusID
 	case MigStaticDeviceType:
@@ -200,7 +215,7 @@ func (d AllocatableDevices) GetVfioDevices() []*AllocatableDevice {
 func (d AllocatableDevices) GpuUUIDs() []string {
 	var uuids []string
 	for _, dev := range d {
-		if dev.Type() == GpuDeviceType {
+		if dev.Type() == GpuDeviceType || dev.Type() == HAMiGpuDeviceType {
 			uuids = append(uuids, dev.UUID())
 		}
 	}

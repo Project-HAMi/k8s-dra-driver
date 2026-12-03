@@ -34,15 +34,16 @@ import (
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2"
 
-	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
-	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/info"
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
-	pkgflags "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flags"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/metrics"
+
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/common"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
+	pkgflags "github.com/Project-HAMi/k8s-dra-driver/pkg/flags"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/version"
 )
 
 const (
-	DriverName                         = "gpu.nvidia.com"
+	DriverName                         = "hami-core-gpu.project-hami.io"
 	DriverPluginCheckpointFileBasename = "checkpoint.json"
 )
 
@@ -57,6 +58,7 @@ type Flags struct {
 	containerDriverRoot           string
 	hostDriverRoot                string
 	hostRoot                      string
+	hostHookPath                  string
 	nvidiaCDIHookPath             string
 	imageName                     string
 	imagePullSecrets              string
@@ -68,6 +70,7 @@ type Flags struct {
 	klogVerbosity                 int
 	additionalXidsToIgnore        string
 	consumableShares              string
+	preConfiguredDeviceMemory     string
 }
 
 type Config struct {
@@ -75,6 +78,7 @@ type Config struct {
 	clientsets           pkgflags.ClientSets
 	imagePullSecretNames []string
 	imagePullPolicy      string
+	deviceMemoryBytes    uint64
 }
 
 func (c Config) DriverPluginPath() string {
@@ -94,6 +98,13 @@ func newApp() *cli.App {
 	flags := &Flags{}
 
 	cliFlags := []cli.Flag{
+		&cli.StringFlag{
+			Name:        "pre-configured-device-memory",
+			Usage:       "Default HAMi-Core fallback memory budget (Kubernetes Quantity, rounded up to 1 MiB).",
+			Value:       "0",
+			Destination: &flags.preConfiguredDeviceMemory,
+			EnvVars:     []string{"PRE_CONFIGURED_DEVICE_MEMORY"},
+		},
 		&cli.StringFlag{
 			Name:        "node-name",
 			Usage:       "The name of the node to be worked on.",
@@ -136,6 +147,13 @@ func newApp() *cli.App {
 			Destination: &flags.hostRoot,
 			EnvVars:     []string{"HOST_ROOT"},
 			Usage:       "the path where the root path of the host file system is mounted in the container (required when PassthroughSupport feature gate is enabled)",
+		},
+		&cli.StringFlag{
+			Name:        "host-hook-path",
+			Value:       "/usr/local",
+			Usage:       "the host path where vGPU hooks and claim caches are rooted (mount its vgpu directory at /usr/local/vgpu in the plugin)",
+			Destination: &flags.hostHookPath,
+			EnvVars:     []string{hostHookPathEnvVar},
 		},
 		&cli.StringFlag{
 			Name:        "nvidia-cdi-hook-path",
@@ -223,8 +241,8 @@ func newApp() *cli.App {
 	cliFlags = append(cliFlags, loggingConfig.Flags()...)
 
 	app := &cli.App{
-		Name:            "gpu-kubelet-plugin",
-		Usage:           "gpu-kubelet-plugin implements a DRA driver plugin for NVIDIA GPUs.",
+		Name:            "hami-core-gpu-kubelet-plugin",
+		Usage:           "hami-core-gpu-kubelet-plugin implements a DRA driver plugin for NVIDIA GPUs with HAMi-Core support",
 		ArgsUsage:       " ",
 		HideHelpCommand: true,
 		Flags:           cliFlags,
@@ -243,6 +261,9 @@ func newApp() *cli.App {
 			return err
 		},
 		Action: func(c *cli.Context) error {
+			for k, v := range featuregates.ToMap() {
+				fmt.Println(k, " = ", v)
+			}
 			if err := featuregates.ValidateFeatureGates(); err != nil {
 				return fmt.Errorf("feature gate validation failed: %w", err)
 			}
@@ -273,7 +294,7 @@ func newApp() *cli.App {
 			logs.FlushLogs()
 			return nil
 		},
-		Version: info.GetVersionString(),
+		Version: version.Version(),
 	}
 
 	// We remove the -v alias for the version flag so as to not conflict with the -v flag used for klog.
@@ -319,6 +340,13 @@ func validateCLIFlags(flags *Flags) error {
 
 // RunPlugin initializes and runs the GPU kubelet plugin.
 func RunPlugin(ctx context.Context, config *Config) error {
+	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	defer cancel()
+
+	if err := config.loadDeviceMemoryBudget(ctx, featuregates.Enabled(featuregates.HAMiCoreSupport)); err != nil {
+		return err
+	}
+
 	common.StartDebugSignalHandlers()
 
 	// Create the plugin directory
@@ -345,9 +373,6 @@ func RunPlugin(ctx context.Context, config *Config) error {
 	case !info.IsDir():
 		return fmt.Errorf("path for cdi file generation is not a directory: '%v'", config.flags.cdiRoot)
 	}
-
-	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
-	defer cancel()
 
 	metrics.InitializeDRARequestMetrics(DriverName)
 

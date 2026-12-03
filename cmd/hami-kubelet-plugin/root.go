@@ -36,6 +36,8 @@ var librarySearchPaths = []string{
 	"/lib64",
 	"/lib/x86_64-linux-gnu",
 	"/lib/aarch64-linux-gnu",
+	"/usr/local/lib",
+	"/usr/local/lib64",
 }
 
 func (r root) getDriverLibraryPath() (string, error) {
@@ -63,6 +65,7 @@ func (r root) getNvidiaSMIPath() (string, error) {
 		"/usr/sbin",
 		"/bin",
 		"/sbin",
+		"/usr/local/bin",
 	}
 
 	binaryPath, err := r.findFile("nvidia-smi", binarySearchPaths...)

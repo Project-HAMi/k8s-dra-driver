@@ -28,7 +28,8 @@ import (
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/fabricmanager"
-	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
+
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
 func TestValidateNoOverlappingPreparedDevices(t *testing.T) {

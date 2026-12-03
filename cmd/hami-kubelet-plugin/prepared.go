@@ -32,6 +32,8 @@ type PreparedDeviceList []PreparedDevice
 type PreparedDevices []*PreparedDeviceGroup
 
 type PreparedDevice struct {
+	// Represents a HAMi-Core injected GPU.
+	HAMiGpu *PreparedHAMiGpu `json:"hami-gpu"`
 	// Represents a prepared full GPU.
 	Gpu *PreparedGpu `json:"gpu"`
 	// Represents a prepared MIG device, regardless of whether this was created
@@ -65,6 +67,9 @@ type PreparedDeviceGroup struct {
 }
 
 func (d PreparedDevice) Type() string {
+	if d.HAMiGpu != nil {
+		return HAMiGpuDeviceType
+	}
 	if d.Gpu != nil {
 		return GpuDeviceType
 	}
@@ -79,6 +84,8 @@ func (d PreparedDevice) Type() string {
 
 func (d *PreparedDevice) CanonicalName() string {
 	switch d.Type() {
+	case HAMiGpuDeviceType:
+		return d.HAMiGpu.Info.CanonicalName()
 	case GpuDeviceType:
 		return d.Gpu.Device.DeviceName
 	case PreparedMigDeviceType:
@@ -140,6 +147,8 @@ func (g *PreparedDeviceGroup) GetDevices() []kubeletplugin.Device {
 	var devices []kubeletplugin.Device
 	for _, device := range g.Devices {
 		switch device.Type() {
+		case HAMiGpuDeviceType:
+			devices = append(devices, kubeletplugin.Device(*device.HAMiGpu.Device))
 		case GpuDeviceType:
 			devices = append(devices, kubeletplugin.Device(*device.Gpu.Device))
 		case PreparedMigDeviceType:
