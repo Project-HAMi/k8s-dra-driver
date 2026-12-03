@@ -34,9 +34,9 @@ import (
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/klog/v2"
 
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/featuregates"
-	"github.com/NVIDIA/k8s-dra-driver-gpu/pkg/flock"
+	// "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
 
 // DriverPrepUprepFlockPath is the path to a lock file used to make sure
@@ -334,6 +334,10 @@ func (d *driver) HandleError(ctx context.Context, err error, msg string) {
 	// For now we just follow the advice documented in the DRAPlugin API docs.
 	// See: https://pkg.go.dev/k8s.io/apimachinery/pkg/util/runtime#HandleErrorWithContext
 	runtime.HandleErrorWithContext(ctx, err, msg)
+}
+
+func (d *driver) WatchHealthStatus(context.Context, chan<- kubeletplugin.DeviceHealthReport) error {
+	return kubeletplugin.ErrHealthNotSupported
 }
 
 func (d *driver) nodePrepareResource(ctx context.Context, claim *resourceapi.ResourceClaim) kubeletplugin.PrepareResult {

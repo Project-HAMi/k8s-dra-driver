@@ -37,7 +37,7 @@ import (
 	cdiparser "tags.cncf.io/container-device-interface/pkg/parser"
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
 
-	//"github.com/NVIDIA/k8s-dra-driver-gpu/internal/common"
+	//"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/common"
 )
 

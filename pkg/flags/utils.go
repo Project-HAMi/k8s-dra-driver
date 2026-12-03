@@ -21,10 +21,10 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/urfave/cli/v2"
-	"k8s.io/apimachinery/pkg/util/dump"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/dump"
 
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/featuregates"
+	// "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 

@@ -21,7 +21,7 @@ import (
 
 	resourceapi "k8s.io/api/resource/v1"
 
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/featuregates"
+	// "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 

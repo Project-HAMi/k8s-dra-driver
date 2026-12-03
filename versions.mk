@@ -60,7 +60,6 @@ VERSION_GHCR_CHART ?= $(VERSION_W_COMMIT:v%=%)-chart
 
 # nvVersion represents the version of k8s-dra-drvier-gpu that this project is based on
 NVVERSION := 25.12.0
-vNVVERSION := v$(NVVERSION:v%=%)
 
 print-%:
 	@echo $($*)

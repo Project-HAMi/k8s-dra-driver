@@ -31,13 +31,13 @@ import (
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2"
 
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/internal/common"
+	// "sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/common"
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/internal/info"
+	// "sigs.k8s.io/dra-driver-nvidia-gpu/internal/info"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/version"
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/featuregates"
+	// "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
-	// pkgflags "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/flags"
+	// pkgflags "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flags"
 	pkgflags "github.com/Project-HAMi/k8s-dra-driver/pkg/flags"
 )
 

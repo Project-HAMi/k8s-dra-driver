@@ -24,7 +24,7 @@ import (
 	"github.com/urfave/cli/v2"
 	"k8s.io/component-base/featuregate"
 
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/featuregates"
+	// "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 

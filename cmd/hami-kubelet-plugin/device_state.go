@@ -34,11 +34,11 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	configapi "github.com/NVIDIA/k8s-dra-driver-gpu/api/nvidia.com/resource/v1beta1"
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/featuregates"
-	"github.com/NVIDIA/k8s-dra-driver-gpu/pkg/flock"
+	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	// "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/featuregates"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/bootid"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
 )
 
 type OpaqueDeviceConfig struct {
