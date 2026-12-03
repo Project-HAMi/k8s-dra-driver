@@ -346,6 +346,34 @@ func TestHAMiPrepareNumbersGPUsAcrossConfigGroups(t *testing.T) {
 	}, slices.Compact(limits))
 }
 
+// A shareable GPU allocated to two requests of one claim is prepared once: one
+// CDI device serving both requests, with both capacities added to the limit.
+func TestHAMiPrepareMergesRequestsOnSameDevice(t *testing.T) {
+	ctx := context.Background()
+	claim := testHAMiClaim(t, "uid-a", 20, "1Gi")
+	second := claim.Status.Allocation.Devices.Results[0]
+	second.Request = "gpu-b"
+	second.ConsumedCapacity = map[resourceapi.QualifiedName]resource.Quantity{
+		"cores":  *resource.NewQuantity(30, resource.DecimalSI),
+		"memory": resource.MustParse("2Gi"),
+	}
+	claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results, second)
+	s := newTestPrepareDeviceState(t, claim)
+
+	devices, err := s.Prepare(ctx, claim)
+	require.NoError(t, err)
+	require.Equal(t, []kubeletplugin.Device{{
+		Requests:     []string{"gpu", "gpu-b"},
+		PoolName:     testNodeName,
+		DeviceName:   "hami-gpu-0",
+		CDIDeviceIDs: []string{cdiVendor + "/" + cdiClaimClass + "=uid-a-hami-gpu-0"},
+	}}, devices)
+
+	edits := claimDeviceEdits(t, s, "uid-a")
+	require.Contains(t, edits.Env, "CUDA_DEVICE_SM_LIMIT_0=50")
+	require.Contains(t, edits.Env, "CUDA_DEVICE_MEMORY_LIMIT_0=3072m")
+}
+
 // A plugin crash between the two checkpoint writes leaves the claim in
 // PrepareStarted. The kubelet's retry must complete it.
 func TestHAMiPrepareResumesStartedClaim(t *testing.T) {

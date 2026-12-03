@@ -842,6 +842,7 @@ func TestGetCDIContainerEditsCachePath(t *testing.T) {
 		UID:      pod.UID,
 	}})
 	claim.Status.Allocation.Devices.Results = []resourceapi.DeviceRequestAllocationResult{{
+		Driver: DriverName,
 		Device: "hami-gpu-0",
 		ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{
 			"cores":  resource.MustParse("30"),
@@ -942,6 +943,7 @@ func TestGetCDIContainerEditsDeviceLimitMapping(t *testing.T) {
 				memoryMiB := int64(2816 * (i + 1))
 				cores := int64(25 * (i + 1))
 				result := resourceapi.DeviceRequestAllocationResult{
+					Driver: DriverName,
 					Device: gpu.CanonicalName(),
 					ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{
 						"memory": *resource.NewQuantity(memoryMiB*1024*1024, resource.BinarySI),
@@ -1184,4 +1186,44 @@ func TestNewHAMiCoreManagerHostHookPath(t *testing.T) {
 			require.Equal(t, hookPath, manager.containerHookPath)
 		})
 	}
+}
+
+// A shareable GPU allocated to several requests of one claim carries one
+// consumed capacity per request; the container limit is their sum.
+func TestGetConsumableCapacityMapSumsSameDevice(t *testing.T) {
+	// Use decimal-backed memory to catch mutation through shallow Quantity copies.
+	claim := testHAMiClaim(t, "uid-a", 20, "1.000000000Gi")
+	second := claim.Status.Allocation.Devices.Results[0]
+	second.Request = "gpu-b"
+	second.ConsumedCapacity = map[resourceapi.QualifiedName]resource.Quantity{
+		"cores":  resource.MustParse("30"),
+		"memory": resource.MustParse("2Gi"),
+	}
+	claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results, second)
+	original := claim.DeepCopy()
+	manager := &HAMiCoreManager{}
+
+	for range 2 {
+		capacity := manager.getConsumableCapacityMap(claim)["hami-gpu-0"]
+		cores, memory := capacity["cores"], capacity["memory"]
+		require.Equal(t, int64(50), cores.Value())
+		require.Equal(t, int64(3<<30), memory.Value())
+		require.Equal(t, original, claim, "summing capacity must not mutate the claim")
+	}
+}
+
+func TestGetConsumableCapacityMapIgnoresOtherDrivers(t *testing.T) {
+	claim := testHAMiClaim(t, "uid-a", 20, "1Gi")
+	other := claim.Status.Allocation.Devices.Results[0]
+	other.Request = "other"
+	other.Driver = "other.example.com"
+	claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results, other)
+	other.Device = "other-device"
+	claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results, other)
+
+	capacity := (&HAMiCoreManager{}).getConsumableCapacityMap(claim)
+	require.Len(t, capacity, 1)
+	cores, memory := capacity["hami-gpu-0"]["cores"], capacity["hami-gpu-0"]["memory"]
+	require.Equal(t, int64(20), cores.Value())
+	require.Equal(t, int64(1<<30), memory.Value())
 }
