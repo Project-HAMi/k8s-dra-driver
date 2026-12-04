@@ -1,75 +1,60 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+Copyright The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package main
 
 import (
 	"fmt"
 
-	"github.com/Masterminds/semver"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/api/validate/constraints"
-	"k8s.io/dynamic-resource-allocation/deviceattribute"
-	"k8s.io/utils/ptr"
 )
 
 type PartCapacityMap map[resourceapi.QualifiedName]resourceapi.DeviceCapacity
 
-// KEP 4815 device announcement: return device attributes for a partition that
-// represents the full, regular GPU.
-func (d *GpuInfo) PartDevAttributes() map[resourceapi.QualifiedName]resourceapi.DeviceAttribute {
-	// TODO: Consume GetPCIBusIDAttribute from https://github.com/kubernetes/kubernetes/blob/4c5746c0bc529439f78af458f8131b5def4dbe5d/staging/src/k8s.io/dynamic-resource-allocation/deviceattribute/attribute.go#L39
-	pciBusIDAttrName := resourceapi.QualifiedName(deviceattribute.StandardDeviceAttributePrefix + "pciBusID")
-	return map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-		"type": {
-			StringValue: ptr.To(GpuDeviceType),
-		},
-		"uuid": {
-			StringValue: &d.UUID,
-		},
-		"productName": {
-			StringValue: &d.productName,
-		},
-		"brand": {
-			StringValue: &d.brand,
-		},
-		"architecture": {
-			StringValue: &d.architecture,
-		},
-		"cudaComputeCapability": {
-			VersionValue: ptr.To(semver.MustParse(d.cudaComputeCapability).String()),
-		},
-		"driverVersion": {
-			VersionValue: ptr.To(semver.MustParse(d.driverVersion).String()),
-		},
-		"cudaDriverVersion": {
-			VersionValue: ptr.To(semver.MustParse(d.cudaDriverVersion).String()),
-		},
-		pciBusIDAttrName: {
-			StringValue: &d.pcieBusID,
+// This is the single source of truth for the non-MIG full-GPU capacity
+// field and MUST be used by both the GetDevice() path and the
+// partitions PartCapacities(). The two publish paths are
+// dispatched separately (feature-gate-gated in publishResources()), so
+// without a shared helper they may silently drift.
+func (d *GpuInfo) fullGpuCapacity() PartCapacityMap {
+	if d.memoryBytes == nil {
+		return nil
+	}
+	return PartCapacityMap{
+		"memory": resourceapi.DeviceCapacity{
+			Value: *resource.NewQuantity(int64(*d.memoryBytes), resource.BinarySI),
 		},
 	}
 }
 
 // KEP 4815 device announcement: return the full device capacity for this device
 // (uses information from looking at all MIG profiles beforehand).
+//
+// When MIG profiles have not been inspected for Full GPU (e.g. on Ampere
+// with MIG disabled), maxCapacities is empty. Fall back to advertising
+// at least the GPU's total memory, matching the
+// legacy non-DynamicMIG GetDevice() path so that the full GPU device is
+// announced with quantitative capacity in both paths.
 func (d *GpuInfo) PartCapacities() PartCapacityMap {
-	return d.maxCapacities
+	if len(d.maxCapacities) > 0 {
+		return d.maxCapacities
+	}
+	return d.fullGpuCapacity()
 }
 
 // KEP 4815 device announcement: return the name for the shared counter
@@ -83,6 +68,14 @@ func (d *GpuInfo) GetSharedCounterSetName() string {
 // define one counter per device capacity dimension, and add one counter
 // (capacity 1) per memory slice.
 func (d *GpuInfo) PartSharedCounterSets() []resourceapi.CounterSet {
+	// Returns nil when no MIG profile data has been collected for this GPU
+	// (e.g. on Ampere with MIG disabled, or for vGPU guests). Such GPUs have
+	// no partitions, so a per-GPU CounterSet has no consumers and the
+	// Kubernetes API would reject an empty Counters map.
+	// error: spec.sharedCounters[0].counters: Required value
+	if len(d.maxCapacities) == 0 {
+		return nil
+	}
 	return []resourceapi.CounterSet{{
 		Name:     d.GetSharedCounterSetName(),
 		Counters: addCountersForMemSlices(capacitiesToCounters(d.maxCapacities), 0, d.memSliceCount),
@@ -94,6 +87,11 @@ func (d *GpuInfo) PartSharedCounterSets() []resourceapi.CounterSet {
 // allocated, all available counters drop to zero. 2) when the smallest
 // partition gets allocated, the full device cannot be allocated anymore.
 func (d *GpuInfo) PartConsumesCounters() []resourceapi.DeviceCounterConsumption {
+	// Returns nil when no MIG profile data has been collected for this GPU
+	// (matches PartSharedCounterSets — there is no CounterSet to consume from).
+	if len(d.maxCapacities) == 0 {
+		return nil
+	}
 	return []resourceapi.DeviceCounterConsumption{{
 		CounterSet: d.GetSharedCounterSetName(),
 		Counters:   addCountersForMemSlices(capacitiesToCounters(d.maxCapacities), 0, d.memSliceCount),
@@ -104,7 +102,7 @@ func (d *GpuInfo) PartConsumesCounters() []resourceapi.DeviceCounterConsumption 
 func (d *GpuInfo) PartGetDevice() resourceapi.Device {
 	dev := resourceapi.Device{
 		Name:             d.CanonicalName(),
-		Attributes:       d.PartDevAttributes(),
+		Attributes:       d.Attributes(),
 		Capacity:         d.PartCapacities(),
 		ConsumesCounters: d.PartConsumesCounters(),
 	}
@@ -122,8 +120,8 @@ func (d *GpuInfo) PartGetDevice() resourceapi.Device {
 func (i *MigSpec) PartGetDevice() resourceapi.Device {
 	d := resourceapi.Device{
 		Name:             i.CanonicalName(),
-		Attributes:       i.PartAttributes(),
-		Capacity:         i.PartCapacities(),
+		Attributes:       i.Attributes(),
+		Capacity:         i.Capacities(),
 		ConsumesCounters: i.PartConsumesCounters(),
 	}
 	return d
@@ -170,64 +168,14 @@ func (i *MigSpec) PartGetDevice() resourceapi.Device {
 // 3) If `capacity“ is in our case always encoding the _same_ information as
 // `consumesCounters` then that is a lot of duplication and feels a bit wrong.
 // They serve a different need, and hence there may be differences.
-func (i MigSpec) PartCapacities() PartCapacityMap {
-	p := i.GIProfileInfo
-	return PartCapacityMap{
-		"multiprocessors": intcap(p.MultiprocessorCount),
-		"copyEngines":     intcap(p.CopyEngineCount),
-		"decoders":        intcap(p.DecoderCount),
-		"encoders":        intcap(p.EncoderCount),
-		"jpegEngines":     intcap(p.JpegCount),
-		"ofaEngines":      intcap(p.OfaCount),
-		// In the k8s world, we love announcing unit-less memory :-). `memory`
-		// here is announced implicitly with the unit "Bytes". The MIG profile's
-		// MemorySizeMB` property comes straight from NVML and is documented in
-		// the public API docs with "Memory size in MBytes". As it says "MB" and
-		// not MiB", one could assume that unit to be 10^6 Bytes. However, in
-		// nvml.h this type's property is documented with `memorySizeMB; //!<
-		// Device memory size (in MiB)`. Hence, the unit is 2^20 Bytes (1024 *
-		// 1024 Bytes).
-		"memory": intcap(int64(p.MemorySizeMB * 1024 * 1024)),
-	}
+func (i MigSpec) Capacities() PartCapacityMap {
+	return CommonCapacitiesMig(&i.GIProfileInfo)
 }
 
-func (i MigSpec) PartAttributes() map[resourceapi.QualifiedName]resourceapi.DeviceAttribute {
-	// TODO: Consume GetPCIBusIDAttribute from https://github.com/kubernetes/kubernetes/blob/4c5746c0bc529439f78af458f8131b5def4dbe5d/staging/src/k8s.io/dynamic-resource-allocation/deviceattribute/attribute.go#L39
-	pciBusIDAttrName := resourceapi.QualifiedName(deviceattribute.StandardDeviceAttributePrefix + "pciBusID")
-	return map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-		// TODOMIG:
-		// - do not hard-code "mig"?
-		"type": {
-			StringValue: ptr.To("mig"),
-		},
-		"parentUUID": {
-			StringValue: &i.Parent.UUID,
-		},
-		"profile": {
-			StringValue: ptr.To(i.Profile.String()),
-		},
-		"productName": {
-			StringValue: &i.Parent.productName,
-		},
-		"brand": {
-			StringValue: &i.Parent.brand,
-		},
-		"architecture": {
-			StringValue: &i.Parent.architecture,
-		},
-		"cudaComputeCapability": {
-			VersionValue: ptr.To(semver.MustParse(i.Parent.cudaComputeCapability).String()),
-		},
-		"driverVersion": {
-			VersionValue: ptr.To(semver.MustParse(i.Parent.driverVersion).String()),
-		},
-		"cudaDriverVersion": {
-			VersionValue: ptr.To(semver.MustParse(i.Parent.cudaDriverVersion).String()),
-		},
-		pciBusIDAttrName: {
-			StringValue: &i.Parent.pcieBusID,
-		},
-	}
+func (i MigSpec) Attributes() map[resourceapi.QualifiedName]resourceapi.DeviceAttribute {
+	// All profiles are expected to have the same profile name.
+	// So pick the first one.
+	return CommonAttributesMig(i.Parent, i.CandidateProfiles[0].String())
 }
 
 func capacitiesToCounters(m PartCapacityMap) map[string]resourceapi.Counter {
@@ -263,23 +211,28 @@ func capacitiesToCounters(m PartCapacityMap) map[string]resourceapi.Counter {
 func (i MigSpec) PartConsumesCounters() []resourceapi.DeviceCounterConsumption {
 	return []resourceapi.DeviceCounterConsumption{{
 		CounterSet: i.Parent.GetSharedCounterSetName(),
-		Counters:   addCountersForMemSlices(capacitiesToCounters(i.PartCapacities()), int(i.Placement.Start), int(i.Placement.Size)),
+		Counters:   addCountersForMemSlices(capacitiesToCounters(i.Capacities()), int(i.Placement.Start), int(i.Placement.Size)),
 	}}
 }
 
 // A variant of the legacy `GetDevice()`, for the Partitionable Devices paradigm.
-func (d *AllocatableDevice) PartGetDevice() resourceapi.Device {
+func (d *AllocatableDevice) PartGetDevice(config *Config) resourceapi.Device {
 	switch d.Type() {
 	case GpuDeviceType:
-		return d.Gpu.PartGetDevice()
+		dev := d.Gpu.PartGetDevice()
+		applyConsumableShares(&dev, config)
+		return dev
 	case MigStaticDeviceType:
 		panic("PartGetDevice() called for MigStaticDeviceType")
 	case MigDynamicDeviceType:
-		return d.MigDynamic.PartGetDevice()
+		dev := d.MigDynamic.PartGetDevice()
+		applyConsumableShares(&dev, config)
+		return dev
 	case VfioDeviceType:
 		panic("not yet implemented")
+	default:
+		panic("unexpected type for AllocatableDevice")
 	}
-	panic("unexpected type for AllocatableDevice")
 }
 
 // Insert one counter for each memory slice consumed, as given by the `start`

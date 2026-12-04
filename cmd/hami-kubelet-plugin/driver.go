@@ -1,18 +1,18 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+Copyright The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package main
 
@@ -25,17 +25,21 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Masterminds/semver"
+	"github.com/Masterminds/semver/v3"
 	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/runtime"
 	coreclientset "k8s.io/client-go/kubernetes"
+	drametadatav1alpha1 "k8s.io/dynamic-resource-allocation/api/metadata/v1alpha1"
+	drametadatav1beta1 "k8s.io/dynamic-resource-allocation/api/metadata/v1beta1"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/klog/v2"
 
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/featuregates"
-	"github.com/NVIDIA/k8s-dra-driver-gpu/pkg/flock"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flock"
+	drametrics "sigs.k8s.io/dra-driver-nvidia-gpu/pkg/metrics"
+
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
@@ -47,7 +51,9 @@ const DriverPrepUprepFlockFileName = "pu.lock"
 type deviceHealthMonitor interface {
 	Start(context.Context) error
 	Stop()
-	Unhealthy() <-chan *AllocatableDevice
+	Unhealthy() <-chan *DeviceHealthEvent
+	// Allows the driver to query the HealthMonitor's health policy
+	IsEventNonFatal(event *DeviceHealthEvent) bool
 }
 
 type driver struct {
@@ -73,42 +79,46 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	useSplitSlices := false
 
 	if featuregates.Enabled(featuregates.DynamicMIG) {
-		// Could be done in NewDeviceState, but I want to make sure that the
-		// checkpoint machinery is ready to use -- that's more obvious here.
-		//
-		// Generally, when `featuregates.DynamicMIG` is enabled, we have to make
-		// difficult but good decisions about incarnated MIG devices found
-		// during program startup. We could
-		//
-		// 1) assume they are under control of an external entity, and not
-		// announce them. That's likely not true. As hard as we try, as part of
-		// dynamic MIG device management, given enough time and circumstances,
-		// we might actually leave a MIG device behind where we shouldn't (as of
-		// bugs, as of aggressive operations / admin intervention, ...).
-		//
-		// 2) not do anythin special: not good; we would still announce the
-		// corresponding abstract MIG device and once the scheduler assigns a
-		// job, a relevant NodePrepareResources() call will try to create that
-		// specific MIG device. And that will fail, because that MIG device
-		// already exists -- users see something like "prepare devices failed:
-		// error creating MIG device: error creating GPU instance for
-		// 'gpu-0-mig-1g24gb-0': Insufficient Resources.
-		//
-		// 3) Use the node-local checkpoint as the source of truth. Any MIG
-		// device that corresponds to "partially prepared" claims should be
-		// destroyed, and any MIG device that is not mentioned in the checkpoint
-		// at all must be destroyed). Both is done below. Only those of
-		// completely prepared claims can stay; assuming that the central
-		// scheduler state is equivalent. TODO: review if this logic is correct;
-		// or if it potentially is too invasive for certain edge cases.
-		state.DestroyUnknownMIGDevices(ctx)
+		if !state.IsMigCapable() {
+			klog.Warningf("DynamicMIG enabled but no MIG capable GPU found on this node; falling back to legacy Full GPU support")
+		} else {
+			// Could be done in NewDeviceState, but I want to make sure that the
+			// checkpoint machinery is ready to use -- that's more obvious here.
+			//
+			// Generally, when `featuregates.DynamicMIG` is enabled, we have to make
+			// difficult but good decisions about incarnated MIG devices found
+			// during program startup. We could
+			//
+			// 1) assume they are under control of an external entity, and not
+			// announce them. That's likely not true. As hard as we try, as part of
+			// dynamic MIG device management, given enough time and circumstances,
+			// we might actually leave a MIG device behind where we shouldn't (as of
+			// bugs, as of aggressive operations / admin intervention, ...).
+			//
+			// 2) not do anythin special: not good; we would still announce the
+			// corresponding abstract MIG device and once the scheduler assigns a
+			// job, a relevant NodePrepareResources() call will try to create that
+			// specific MIG device. And that will fail, because that MIG device
+			// already exists -- users see something like "prepare devices failed:
+			// error creating MIG device: error creating GPU instance for
+			// 'gpu-0-mig-1g24gb-0': Insufficient Resources.
+			//
+			// 3) Use the node-local checkpoint as the source of truth. Any MIG
+			// device that corresponds to "partially prepared" claims should be
+			// destroyed, and any MIG device that is not mentioned in the checkpoint
+			// at all must be destroyed). Both is done below. Only those of
+			// completely prepared claims can stay; assuming that the central
+			// scheduler state is equivalent. TODO: review if this logic is correct;
+			// or if it potentially is too invasive for certain edge cases.
+			state.DestroyUnknownMIGDevices(ctx)
 
-		// Read Kubernetes API server version to determine which ResourceSlice
-		// model to use.
-		var err error
-		useSplitSlices, err = shouldUseSplitResourceSlices(config.clientsets.Core)
-		if err != nil {
-			return nil, fmt.Errorf("failed to determine ResourceSlice model: %w", err)
+			// Read Kubernetes API server version to determine which ResourceSlice
+			// model to use.
+			var err error
+			useSplitSlices, err = shouldUseSplitResourceSlices(config.clientsets.Core)
+			if err != nil {
+				return nil, fmt.Errorf("failed to determine ResourceSlice model: %w", err)
+			}
 		}
 	}
 
@@ -121,16 +131,26 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		useSplitResourceSlices: useSplitSlices,
 	}
 
-	helper, err := kubeletplugin.Start(
-		ctx,
-		driver,
+	opts := []kubeletplugin.Option{
 		kubeletplugin.KubeClient(driver.client),
 		kubeletplugin.NodeName(config.flags.nodeName),
 		kubeletplugin.DriverName(DriverName),
 		kubeletplugin.Serialize(false),
 		kubeletplugin.RegistrarDirectoryPath(config.flags.kubeletRegistrarDirectoryPath),
 		kubeletplugin.PluginDataDirectoryPath(config.DriverPluginPath()),
-	)
+	}
+	// KEP-5304: Enable Device Metadata support for the kubelet plugin implementation.
+	// See: https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/5304-dra-attributes-downward-api
+	if featuregates.Enabled(featuregates.DeviceMetadata) {
+		opts = append(opts, kubeletplugin.EnableDeviceMetadata(true, []schema.GroupVersion{
+			drametadatav1beta1.SchemeGroupVersion,
+			drametadatav1alpha1.SchemeGroupVersion,
+		}))
+	}
+	// This plugin does not report device health (KEP-4680), so don't
+	// advertise the DRAResourceHealth service to the kubelet.
+	opts = append(opts, kubeletplugin.HealthService(false))
+	helper, err := kubeletplugin.Start(ctx, driver, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +163,7 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	driver.healthcheck = healthcheck
 
 	if featuregates.Enabled(featuregates.NVMLDeviceHealthCheck) {
-		deviceHealthMonitor, err := newNvmlDeviceHealthMonitor(config, state.allocatable, state.nvdevlib)
+		deviceHealthMonitor, err := newNvmlDeviceHealthMonitor(config, state.perGPUAllocatable, state.nvdevlib)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create NVML device health monitor: %w", err)
 		}
@@ -191,22 +211,36 @@ func (d *driver) generateSplitResourceSlices(nodeName string) resourceslice.Driv
 	var allCounterSets []resourceapi.CounterSet
 
 	// Iterate through `perGPUAllocatable` map in predictable order
-	for _, minor := range slices.Sorted(maps.Keys(d.state.perGPUAllocatable)) {
-		allocatable := d.state.perGPUAllocatable[minor]
+	for _, pciBusID := range slices.Sorted(maps.Keys(d.state.perGPUAllocatable.allocatablesMap)) {
+		allocatable := d.state.perGPUAllocatable.allocatablesMap[pciBusID]
 		var deviceSlice resourceslice.Slice
+		var gpuInfo *GpuInfo
 
 		// Stable sort order by devicename
 		for _, devname := range slices.Sorted(maps.Keys(allocatable)) {
 			device := allocatable[devname]
 			klog.V(4).Infof("About to announce device %s", devname)
 
-			// Full GPU: collect its counter sets for the `sharedCountersSlice`.
-			if device.Gpu != nil {
-				allCounterSets = append(allCounterSets, device.Gpu.PartSharedCounterSets()...)
+			// Remember this GPU so we can emit exactly one shared counter
+			// set for it below. MIG partitions reference the parent GPU's
+			// counter set by name, so the counter set must be emitted even
+			// when the full GPU itself is not announced (e.g. on Ampere
+			// with MIG mode enabled, where MIG cannot be toggled without a
+			// GPU reset and so only MIG partitions are allocatable).
+			if gpuInfo == nil {
+				switch {
+				case device.Gpu != nil:
+					gpuInfo = device.Gpu
+				case device.MigDynamic != nil:
+					gpuInfo = device.MigDynamic.Parent
+				}
 			}
 
 			// Add device/partition to the device-only slice for this GPU.
-			deviceSlice.Devices = append(deviceSlice.Devices, device.PartGetDevice())
+			deviceSlice.Devices = append(deviceSlice.Devices, device.PartGetDevice(d.state.config))
+		}
+		if gpuInfo != nil {
+			allCounterSets = append(allCounterSets, gpuInfo.PartSharedCounterSets()...)
 		}
 		gpuslices = append(gpuslices, deviceSlice)
 	}
@@ -233,10 +267,10 @@ func (d *driver) generateCombinedResourceSlices(nodeName string) resourceslice.D
 
 	// Iterate through `perGPUAllocatable` map in predictable order so that the
 	// slices get published in predictable order.
-	for _, minor := range slices.Sorted(maps.Keys(d.state.perGPUAllocatable)) {
-		allocatable := d.state.perGPUAllocatable[minor]
+	for _, pciBusID := range slices.Sorted(maps.Keys(d.state.perGPUAllocatable.allocatablesMap)) {
+		allocatable := d.state.perGPUAllocatable.allocatablesMap[pciBusID]
 		var slice resourceslice.Slice
-		countersets := []resourceapi.CounterSet{}
+		var gpuInfo *GpuInfo
 
 		// Stable sort order by devicename -- makes the order of devices
 		// presented in a resource slice reproducible. Good for debuggability /
@@ -246,18 +280,30 @@ func (d *driver) generateCombinedResourceSlices(nodeName string) resourceslice.D
 			device := allocatable[devname]
 			klog.V(4).Infof("About to announce device %s", devname)
 
-			// Full GPU: take note of countersets, indicating absolute capacity.
-			// For now this is expected to be one counter set.
-			if device.Gpu != nil {
-				countersets = append(countersets, device.Gpu.PartSharedCounterSets()...)
+			// Remember this GPU so we can emit exactly one shared counter
+			// set for it below. MIG partitions reference the parent GPU's
+			// counter set by name, so the counter set must be emitted even
+			// when the full GPU itself is not announced (e.g. on Ampere
+			// with MIG mode enabled, where MIG cannot be toggled without a
+			// GPU reset and so only MIG partitions are allocatable).
+			if gpuInfo == nil {
+				switch {
+				case device.Gpu != nil:
+					gpuInfo = device.Gpu
+				case device.MigDynamic != nil:
+					gpuInfo = device.MigDynamic.Parent
+				}
 			}
 
 			// Add all allocatable devices for this physical GPU to this slice.
 			// This includes not-yet-manifested MIG devices, and the physical
 			// GPU itself.
-			slice.Devices = append(slice.Devices, device.PartGetDevice())
+			slice.Devices = append(slice.Devices, device.PartGetDevice(d.state.config))
 		}
-		slice.SharedCounters = countersets
+
+		if gpuInfo != nil {
+			slice.SharedCounters = gpuInfo.PartSharedCounterSets()
+		}
 		gpuslices = append(gpuslices, slice)
 	}
 
@@ -280,6 +326,13 @@ func (d *driver) Shutdown() error {
 	// Shut down long-lived NVML session.
 	if featuregates.Enabled(featuregates.DynamicMIG) {
 		d.state.nvdevlib.alwaysShutdown()
+	}
+
+	// Tear down the Fabric Manager connection, if one was opened.
+	if d.state.fmManager != nil {
+		if err := d.state.fmManager.Close(); err != nil {
+			klog.Warningf("error closing Fabric Manager connection: %v", err)
+		}
 	}
 
 	if d.deviceHealthMonitor != nil {
@@ -336,20 +389,28 @@ func (d *driver) HandleError(ctx context.Context, err error, msg string) {
 	runtime.HandleErrorWithContext(ctx, err, msg)
 }
 
+func (d *driver) WatchHealthStatus(context.Context, chan<- kubeletplugin.DeviceHealthReport) error {
+	return kubeletplugin.ErrHealthNotSupported
+}
+
 func (d *driver) nodePrepareResource(ctx context.Context, claim *resourceapi.ResourceClaim) kubeletplugin.PrepareResult {
+	t0 := time.Now()
 	// Instead of a global prepare/unprepare (PU) lock, we could rely on
 	// fine-grained checkpoint locking, which was proven to work correctly in
 	// case of DynamicMIG mode. However, out of caution, retain this global PU
 	// lock for now in all modes (re-evaluate the performance impact at a later
 	// time).
-	t0 := time.Now()
+
 	release, err := d.pulock.Acquire(ctx, flock.WithTimeout(10*time.Second))
 	if err != nil {
+		drametrics.IncNodePrepareError(DriverName, "lock_acquire")
 		return kubeletplugin.PrepareResult{
 			Err: fmt.Errorf("error acquiring prep/unprep lock: %w", err),
 		}
 	}
 	defer release()
+	doneInFlight := drametrics.TrackInFlight(DriverName, "prepare")
+	defer doneInFlight()
 	klog.V(6).Infof("t_prep_lock_acq %.3f s", time.Since(t0).Seconds())
 
 	cs := ResourceClaimToString(claim)
@@ -358,6 +419,7 @@ func (d *driver) nodePrepareResource(ctx context.Context, claim *resourceapi.Res
 	klog.V(6).Infof("t_prep %.3f s (claim %s)", time.Since(tprep0).Seconds(), cs)
 
 	if err != nil {
+		drametrics.IncNodePrepareError(DriverName, "prepare_devices")
 		return kubeletplugin.PrepareResult{
 			Err: fmt.Errorf("error preparing devices for claim %s: %w", cs, err),
 		}
@@ -366,23 +428,29 @@ func (d *driver) nodePrepareResource(ctx context.Context, claim *resourceapi.Res
 	if featuregates.Enabled(featuregates.PassthroughSupport) {
 		// Re-advertise updated resourceslice after preparing devices.
 		if err = d.publishResources(ctx, d.state.config); err != nil {
+			drametrics.IncNodePrepareError(DriverName, "publish_resources")
 			return kubeletplugin.PrepareResult{
 				Err: fmt.Errorf("error preparing devices for claim %v: %w", claim.UID, err),
 			}
 		}
 	}
 
-	klog.Infof("Returning newly prepared devices for claim '%s': %v", cs, devs)
+	klog.V(1).Infof("Returning newly prepared devices for claim '%s': %v", cs, devs)
+	drametrics.ObserveRequest(DriverName, "prepare", time.Since(t0))
 	return kubeletplugin.PrepareResult{Devices: devs}
 }
 
 func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplugin.NamespacedObject) error {
 	t0 := time.Now()
+
 	release, err := d.pulock.Acquire(ctx, flock.WithTimeout(10*time.Second))
 	if err != nil {
+		drametrics.IncNodeUnprepareError(DriverName, "lock_acquire")
 		return fmt.Errorf("error acquiring prep/unprep lock: %w", err)
 	}
 	defer release()
+	doneInFlight := drametrics.TrackInFlight(DriverName, "unprepare")
+	defer doneInFlight()
 	klog.V(6).Infof("t_unprep_lock_acq %.3f s", time.Since(t0).Seconds())
 
 	cs := claimRef.String()
@@ -391,16 +459,19 @@ func (d *driver) nodeUnprepareResource(ctx context.Context, claimRef kubeletplug
 	klog.V(6).Infof("t_unprep %.3f s (claim %s)", time.Since(tunprep0).Seconds(), cs)
 
 	if err != nil {
+		drametrics.IncNodeUnprepareError(DriverName, "unprepare_devices")
 		return fmt.Errorf("error unpreparing devices for claim %v: %w", claimRef.String(), err)
 	}
 
 	if featuregates.Enabled(featuregates.PassthroughSupport) {
 		// Re-advertise updated resourceslice after unpreparing devices.
 		if err = d.publishResources(ctx, d.state.config); err != nil {
+			drametrics.IncNodeUnprepareError(DriverName, "publish_resources")
 			return fmt.Errorf("error publishing resources: %w", err)
 		}
 	}
 
+	drametrics.ObserveRequest(DriverName, "unprepare", time.Since(t0))
 	return nil
 }
 
@@ -414,7 +485,7 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 		//
 		// TODO: implement error handler for bad slices:
 		// https://github.com/kubernetes/kubernetes/commit/a171795e313ee9f407fef4897c1a1e2052120991
-		klog.V(1).Infof("featuregates.DynamicMIG enabled: construct ResourceSlice objects according to KEP 4815 (partitionable devices)")
+		klog.V(4).Infof("featuregates.DynamicMIG enabled: construct ResourceSlice objects according to KEP 4815 (partitionable devices)")
 		resources := d.GenerateDriverResources(config.flags.nodeName)
 		if err := d.pluginhelper.PublishResources(ctx, resources); err != nil {
 			return err
@@ -424,9 +495,11 @@ func (d *driver) publishResources(ctx context.Context, config *Config) error {
 
 	// Enumerate the set of GPU, MIG and VFIO devices and publish them
 	var resourceSlice resourceslice.Slice
-	for _, device := range d.state.allocatable {
-		klog.V(4).Infof("About to announce device %s", device.GetDevice().Name)
-		resourceSlice.Devices = append(resourceSlice.Devices, device.GetDevice())
+	for _, devices := range d.state.perGPUAllocatable.allocatablesMap {
+		for _, device := range devices {
+			klog.V(4).Infof("About to announce device %s", device.GetDevice(config).Name)
+			resourceSlice.Devices = append(resourceSlice.Devices, device.GetDevice(config))
+		}
 	}
 
 	resources := resourceslice.DriverResources{
@@ -450,43 +523,36 @@ func (d *driver) deviceHealthEvents(ctx context.Context, nodeName string) {
 		case <-ctx.Done():
 			klog.V(6).Info("Stop processing device health notifications")
 			return
-		case device, ok := <-d.deviceHealthMonitor.Unhealthy():
+		case event, ok := <-d.deviceHealthMonitor.Unhealthy():
 			if !ok {
 				// NVML based deviceHealthMonitor is expected to close only during driver Shutdown.
 				klog.V(6).Info("Health monitor channel closed")
 				return
 			}
-			uuid := device.UUID()
 
-			klog.Warningf("Received unhealthy notification for device: %s", uuid)
-
-			if !device.IsHealthy() {
-				klog.V(6).Infof("Device: %s is aleady marked unhealthy. Skip republishing ResourceSlice", uuid)
+			taint := healthEventToTaint(d.deviceHealthMonitor, event)
+			modified := false
+			for _, dev := range event.Devices {
+				klog.Warningf("Received %s health event for device %s", event.EventType, dev.UUID())
+				if d.state.AddDeviceTaint(dev, taint) {
+					modified = true
+				}
+			}
+			if !modified {
 				continue
 			}
 
-			// Mark device as unhealthy.
-			d.state.UpdateDeviceHealthStatus(device, Unhealthy)
-
-			// Republish resource slice with only healthy devices
-			// There is no remediation loop right now meaning if the unhealthy device is fixed,
-			// driver needs to be restarted to publish the ResourceSlice with all devices
 			var resourceSlice resourceslice.Slice
-			for _, dev := range d.state.allocatable {
-				uuid := dev.UUID()
-				if dev.IsHealthy() {
-					klog.V(6).Infof("Device: %s is healthy, added to ResoureSlice", uuid)
-					resourceSlice.Devices = append(resourceSlice.Devices, dev.GetDevice())
-				} else {
-					klog.Warningf("Device: %s is unhealthy, will be removed from ResoureSlice", uuid)
-				}
-			}
+			for _, devices := range d.state.perGPUAllocatable.allocatablesMap {
+				for _, dev := range devices {
+					d := dev.GetDevice(d.state.config)
 
-			klog.V(4).Info("Rebulishing resourceslice with healthy devices")
-			resources := resourceslice.DriverResources{
-				Pools: map[string]resourceslice.Pool{
-					nodeName: {Slices: []resourceslice.Slice{resourceSlice}},
-				},
+					taints := dev.Taints()
+					if len(taints) > 0 {
+						d.Taints = taints
+					}
+					resourceSlice.Devices = append(resourceSlice.Devices, d)
+				}
 			}
 
 			// NOTE: We only log an error on publish failure and do not retry.
@@ -500,10 +566,25 @@ func (d *driver) deviceHealthEvents(ctx context.Context, nodeName string) {
 			// This is a temporary compromise while device taints/tolerations (KEP-5055)
 			// are available as a Beta feature. An interim improvement could be adding
 			// a retry/backoff or switch to patch updates instead of full republish.
+			klog.V(4).Infof("Republishing ResourceSlice: %d device(s) tainted with %s=%q (effect=%s)",
+				len(event.Devices), taint.Key, taint.Value, taint.Effect)
+
+			resources := resourceslice.DriverResources{
+				Pools: map[string]resourceslice.Pool{
+					nodeName: {Slices: []resourceslice.Slice{resourceSlice}},
+				},
+			}
+
+			// NOTE: GPU_LOST and unmonitored events are already batched at the
+			// sender (all affected devices arrive in a single DeviceHealthEvent).
+			// XID events are still per-device and may cause repeated publishes.
+			// TODO: Add receiver-side event aggregation before PublishResources.
+			// Evaluate two strategies:
+			// 1. Channel drain: non-blocking pull of all pending events (Pro: zero latency; Con: susceptible to NVML lag).
+			// 2. Timer debounce: e.g., 50ms window (Pro: standard K8s API protection; Con: slight delay).
+			// This also needs to be handle properly in the recovery path.
 			if err := d.pluginhelper.PublishResources(ctx, resources); err != nil {
-				klog.Errorf("Failed to publish resources after device health status update: %v", err)
-			} else {
-				klog.V(4).Info("Successfully republished resources without unhealthy device")
+				klog.Errorf("Failed to publish resources after taint update: %v", err)
 			}
 		}
 	}

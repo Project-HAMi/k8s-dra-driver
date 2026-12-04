@@ -1,18 +1,18 @@
 /*
- * Copyright (c) 2022-2023 NVIDIA CORPORATION.  All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+Copyright The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package main
 
@@ -20,9 +20,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/urfave/cli/v2"
@@ -31,14 +34,12 @@ import (
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2"
 
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/internal/common"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/metrics"
+
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/common"
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/internal/info"
-	"github.com/Project-HAMi/k8s-dra-driver/pkg/version"
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/featuregates"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
-	// pkgflags "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/flags"
 	pkgflags "github.com/Project-HAMi/k8s-dra-driver/pkg/flags"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/version"
 )
 
 const (
@@ -47,27 +48,37 @@ const (
 )
 
 type Flags struct {
-	kubeClientConfig              pkgflags.KubeClientConfig
+	kubeClientConfig pkgflags.KubeClientConfig
+
 	nodeName                      string
 	namespace                     string
+	httpEndpoint                  string
+	metricsPath                   string
 	cdiRoot                       string
 	containerDriverRoot           string
 	hostDriverRoot                string
+	hostRoot                      string
 	hostHookPath                  string
 	nvidiaCDIHookPath             string
 	imageName                     string
+	imagePullSecrets              string
+	imagePullPolicy               string
+	serviceAccountName            string
 	kubeletRegistrarDirectoryPath string
 	kubeletPluginsDirectoryPath   string
 	healthcheckPort               int
 	klogVerbosity                 int
 	additionalXidsToIgnore        string
+	consumableShares              string
 	preConfiguredDeviceMemory     string
 }
 
 type Config struct {
-	deviceMemoryBytes uint64
-	flags             *Flags
-	clientsets        pkgflags.ClientSets
+	flags                *Flags
+	clientsets           pkgflags.ClientSets
+	imagePullSecretNames []string
+	imagePullPolicy      string
+	deviceMemoryBytes    uint64
 }
 
 func (c Config) DriverPluginPath() string {
@@ -131,6 +142,13 @@ func newApp() *cli.App {
 			EnvVars:     []string{"DRIVER_ROOT_CTR_PATH"},
 		},
 		&cli.StringFlag{
+			Name:        "host-root",
+			Value:       "/host-root",
+			Destination: &flags.hostRoot,
+			EnvVars:     []string{"HOST_ROOT"},
+			Usage:       "the path where the root path of the host file system is mounted in the container (required when PassthroughSupport feature gate is enabled)",
+		},
+		&cli.StringFlag{
 			Name:        "host-hook-path",
 			Value:       "/usr/local",
 			Usage:       "the host path where vGPU hooks and claim caches are rooted (mount its vgpu directory at /usr/local/vgpu in the plugin)",
@@ -149,6 +167,24 @@ func newApp() *cli.App {
 			Required:    true,
 			Destination: &flags.imageName,
 			EnvVars:     []string{"IMAGE_NAME"},
+		},
+		&cli.StringFlag{
+			Name:        "image-pull-secrets",
+			Usage:       "Comma-separated imagePullSecret names for rendering pod templates (e.g. for MPS control daemon Deployments). Empty string means none.",
+			Destination: &flags.imagePullSecrets,
+			EnvVars:     []string{"IMAGE_PULL_SECRETS"},
+		},
+		&cli.StringFlag{
+			Name:        "image-pull-policy",
+			Usage:       "Image pull policy to use for rendering pod templates (e.g. for MPS control daemon Deployments). Empty string uses the Kubernetes default.",
+			Destination: &flags.imagePullPolicy,
+			EnvVars:     []string{"IMAGE_PULL_POLICY"},
+		},
+		&cli.StringFlag{
+			Name:        "service-account-name",
+			Usage:       "Service account to use for rendering pod templates (e.g. for MPS control daemon Deployments). Empty string uses the Kubernetes default.",
+			Destination: &flags.serviceAccountName,
+			EnvVars:     []string{"SERVICE_ACCOUNT_NAME"},
 		},
 		&cli.StringFlag{
 			Name:        "kubelet-registrar-directory-path",
@@ -178,6 +214,26 @@ func newApp() *cli.App {
 			Value:       "",
 			Destination: &flags.additionalXidsToIgnore,
 			EnvVars:     []string{"ADDITIONAL_XIDS_TO_IGNORE"},
+		},
+		&cli.StringFlag{
+			Name:        "http-endpoint",
+			Usage:       "The TCP network `address` where the metrics HTTP server will listen (example: `:8080`). The default is the empty string, which means the server is disabled.",
+			Destination: &flags.httpEndpoint,
+			EnvVars:     []string{"HTTP_ENDPOINT"},
+		},
+		&cli.StringFlag{
+			Name:        "metrics-path",
+			Usage:       "The HTTP `path` where Prometheus metrics are exposed, disabled if empty.",
+			Value:       "/metrics",
+			Destination: &flags.metricsPath,
+			EnvVars:     []string{"METRICS_PATH"},
+		},
+		&cli.StringFlag{
+			Name:        "consumable-shares",
+			Usage:       "Configure consumable shares support ('disabled', 'memory', 'unlimited', or a positive integer).",
+			Value:       "disabled",
+			Destination: &flags.consumableShares,
+			EnvVars:     []string{"CONSUMABLE_SHARES"},
 		},
 	}
 	cliFlags = append(cliFlags, flags.kubeClientConfig.Flags()...)
@@ -212,15 +268,23 @@ func newApp() *cli.App {
 				return fmt.Errorf("feature gate validation failed: %w", err)
 			}
 
+			if err := validateCLIFlags(flags); err != nil {
+				return fmt.Errorf("invalid CLI flags: %w", err)
+			}
+
 			clientSets, err := flags.kubeClientConfig.NewClientSets()
 			if err != nil {
 				return fmt.Errorf("create client: %w", err)
 			}
 
-			return RunPlugin(c.Context, &Config{
-				flags:      flags,
-				clientsets: clientSets,
-			})
+			config := &Config{
+				flags:                flags,
+				clientsets:           clientSets,
+				imagePullSecretNames: strings.Fields(strings.ReplaceAll(strings.TrimSpace(flags.imagePullSecrets), ",", " ")),
+				imagePullPolicy:      strings.TrimSpace(flags.imagePullPolicy),
+			}
+
+			return RunPlugin(c.Context, config)
 		},
 		After: func(c *cli.Context) error {
 			// Runs after `Action` (regardless of success/error). In urfave cli
@@ -230,7 +294,6 @@ func newApp() *cli.App {
 			logs.FlushLogs()
 			return nil
 		},
-		// Version: info.GetVersionString(),
 		Version: version.Version(),
 	}
 
@@ -241,6 +304,38 @@ func newApp() *cli.App {
 	}
 
 	return app
+}
+
+// Input validation of CLI flags.
+func validateCLIFlags(flags *Flags) error {
+	if featuregates.Enabled(featuregates.PassthroughSupport) {
+		if flags.hostRoot == "" {
+			return fmt.Errorf("host root is required when PassthroughSupport feature gate is enabled")
+		}
+		// Host root FS must be mounted in the container for passthrough support to work.
+		// vsekar: This requirement is for being able to run `modprobe` to load the vfio driver.
+		// This mount would also be a duplicate if the nvidia driver is installed to the host rootFS.
+		// TODO: Reduce scope of the host mounts for least access.
+		if _, err := os.Stat(flags.hostRoot); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("host root is not mounted at %q", flags.hostRoot)
+			}
+			return fmt.Errorf("error checking if host root is mounted at %q: %w", flags.hostRoot, err)
+		}
+	}
+
+	if flags.consumableShares != "disabled" && !featuregates.Enabled(featuregates.ConsumableShares) {
+		return fmt.Errorf("--consumable-shares requires feature gate %s to be enabled", featuregates.ConsumableShares)
+	}
+
+	if flags.consumableShares != "disabled" && flags.consumableShares != "memory" && flags.consumableShares != "unlimited" {
+		val, err := strconv.Atoi(flags.consumableShares)
+		if err != nil || val <= 0 {
+			return fmt.Errorf("invalid value for --consumable-shares: %q (must be 'disabled', 'memory', 'unlimited', or a positive integer)", flags.consumableShares)
+		}
+	}
+
+	return nil
 }
 
 // RunPlugin initializes and runs the GPU kubelet plugin.
@@ -277,6 +372,14 @@ func RunPlugin(ctx context.Context, config *Config) error {
 		return err
 	case !info.IsDir():
 		return fmt.Errorf("path for cdi file generation is not a directory: '%v'", config.flags.cdiRoot)
+	}
+
+	metrics.InitializeDRARequestMetrics(DriverName)
+
+	if config.flags.httpEndpoint != "" {
+		if err := metrics.RunPrometheusMetricsServer(ctx, config.flags.httpEndpoint, config.flags.metricsPath); err != nil {
+			return fmt.Errorf("setup metrics endpoint: %w", err)
+		}
 	}
 
 	// Create and start the driver

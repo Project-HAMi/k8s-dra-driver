@@ -1,43 +1,25 @@
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION.  All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+Copyright The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package main
 
-/*
-#cgo LDFLAGS: -ldl
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <stdlib.h>
-
-// nvmlAddressingModeAvailable returns 1 if nvmlDeviceGetAddressingMode is
-// present in the already-loaded libnvidia-ml, 0 otherwise.
-// This avoids a hard crash on older drivers (< 575.x) that do not export
-// the symbol, which would otherwise be triggered the first time go-nvml's
-// CGo wrapper calls it.
-static int nvmlAddressingModeAvailable() {
-    void *sym = dlsym(RTLD_DEFAULT, "nvmlDeviceGetAddressingMode");
-    return sym != NULL ? 1 : 0;
-}
-*/
-import "C"
-
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,33 +32,33 @@ import (
 	"k8s.io/klog/v2"
 
 	nvdev "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
+	"github.com/NVIDIA/go-nvlib/pkg/nvpassthrough"
 	"github.com/NVIDIA/go-nvlib/pkg/nvpci"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 
-	// "github.com/NVIDIA/k8s-dra-driver-gpu/pkg/featuregates"
 	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
-var errDeviceMemoryUnavailable = errors.New("device memory unavailable")
+type GPUMinor = int
 
 type deviceLib struct {
 	deviceMemoryBytes uint64
 	nvdev.Interface
 	nvmllib           nvml.Interface
 	nvpci             nvpci.Interface
+	nvpasst           nvpassthrough.Interface
 	driverLibraryPath string
 	devRoot           string
+	hostRoot          string
+	sysfsRoot         string
 	nvidiaSMIPath     string
 	gpuInfosByUUID    map[string]*GpuInfo
-	gpuUUIDbyMinor    map[GPUMinor]string
+	gpuUUIDbyPCIBusID map[PCIBusID]string
 	devhandleByUUID   map[string]nvml.Device
 }
 
-type GPUMinor = int
-type PerGPUMinorAllocatableDevices map[GPUMinor]AllocatableDevices
-
-func newDeviceLib(driverRoot root, deviceMemoryBytes uint64) (*deviceLib, error) {
+func newDeviceLib(driverRoot root, hostRoot root, deviceMemoryBytes uint64) (*deviceLib, error) {
 	driverLibraryPath, err := driverRoot.getDriverLibraryPath()
 	if err != nil {
 		return nil, fmt.Errorf("failed to locate driver libraries: %w", err)
@@ -92,7 +74,15 @@ func newDeviceLib(driverRoot root, deviceMemoryBytes uint64) (*deviceLib, error)
 	nvmllib := nvml.New(
 		nvml.WithLibraryPath(driverLibraryPath),
 	)
+	sysfsRoot := strings.TrimSpace(os.Getenv("NVIDIA_DRA_SYSFS_ROOT"))
+	if sysfsRoot != "" {
+		klog.Infof("Using alternate sysfs root: %s", sysfsRoot)
+	}
 	nvpci := nvpci.New()
+	nvpassthrough := nvpassthrough.New(
+		nvpassthrough.WithNvpciLib(nvpci),
+		nvpassthrough.WithHostRoot(string(hostRoot)),
+	)
 
 	d := deviceLib{
 		deviceMemoryBytes: deviceMemoryBytes,
@@ -100,10 +90,13 @@ func newDeviceLib(driverRoot root, deviceMemoryBytes uint64) (*deviceLib, error)
 		nvmllib:           nvmllib,
 		driverLibraryPath: driverLibraryPath,
 		devRoot:           driverRoot.getDevRoot(),
+		hostRoot:          string(hostRoot),
+		sysfsRoot:         sysfsRoot,
 		nvidiaSMIPath:     nvidiaSMIPath,
 		nvpci:             nvpci,
+		nvpasst:           nvpassthrough,
 		gpuInfosByUUID:    make(map[string]*GpuInfo),
-		gpuUUIDbyMinor:    make(map[GPUMinor]string),
+		gpuUUIDbyPCIBusID: make(map[PCIBusID]string),
 		devhandleByUUID:   make(map[string]nvml.Device),
 	}
 
@@ -150,9 +143,12 @@ func setOrOverrideEnvvar(envvars []string, key, value string) []string {
 // DynamicMIG is enabled).
 func (l deviceLib) Init() error {
 	klog.V(6).Infof("Call NVML Init")
-	ret := l.nvmllib.Init()
+	// Its possible there are no GPUs available in NVML.
+	// (Eg: All gpus prepared in passthrough-mode)
+	// We use the INIT_FLAG_NO_GPUS flag to avoid failing if there are no GPUs.
+	ret := l.nvmllib.InitWithFlags(nvml.INIT_FLAG_NO_GPUS)
 	if ret != nvml.SUCCESS {
-		return fmt.Errorf("error initializing NVML: %v", ret)
+		return fmt.Errorf("error initializing NVML: %w", ret)
 	}
 	return nil
 }
@@ -179,7 +175,10 @@ func (l deviceLib) ensureNVML() (func(), nvml.Return) {
 
 	klog.V(6).Infof("Initializing NVML")
 	t0 := time.Now()
-	ret := l.nvmllib.Init()
+	// Its possible there are no GPUs available in NVML.
+	// (Eg: All gpus prepared in passthrough-mode)
+	// We use the INIT_FLAG_NO_GPUS flag to avoid failing if there are no GPUs.
+	ret := l.nvmllib.InitWithFlags(nvml.INIT_FLAG_NO_GPUS)
 	if ret != nvml.SUCCESS {
 		klog.Warningf("Failed to initialize NVML: %s", ret)
 		// Init failed, nothing to cleanup: return no-op.
@@ -191,41 +190,29 @@ func (l deviceLib) ensureNVML() (func(), nvml.Return) {
 }
 
 // Discover devices that are allocatable, on this node.
-func (l deviceLib) enumerateAllPossibleDevices() (AllocatableDevices, PerGPUMinorAllocatableDevices, error) {
-
+func (l deviceLib) enumerateAllPossibleDevices() (*PerGPUAllocatableDevices, error) {
 	perGPUAllocatable, err := l.GetPerGpuAllocatableDevices()
 	if err != nil {
-		return nil, nil, fmt.Errorf("error enumerating allocatable devices: %w", err)
+		return nil, fmt.Errorf("error enumerating allocatable devices: %w", err)
 	}
 
 	if featuregates.Enabled(featuregates.PassthroughSupport) {
 		// Discover passthrough devices and insert them into the
-		// `perGPUAllocatable` map created earlier
-		passthroughDevices, err := l.enumerateGpuPciDevices(perGPUAllocatable)
+		// `perGPUAllocatable` devices map
+		err = l.enumerateGpuVfioDevices(perGPUAllocatable)
 		if err != nil {
-			return nil, nil, fmt.Errorf("error enumerating GPU PCI devices: %w", err)
-		}
-		for minor, ptdevs := range passthroughDevices {
-			for name, adev := range ptdevs {
-				perGPUAllocatable[minor][name] = adev
-			}
+			return nil, fmt.Errorf("error enumerating GPU PCI devices: %w", err)
 		}
 	}
 
-	// Flatten `perGPUAllocatable`.
-	all := make(AllocatableDevices)
-	for _, devices := range perGPUAllocatable {
-		maps.Copy(all, devices)
-	}
-
-	return all, perGPUAllocatable, nil
+	return perGPUAllocatable, nil
 }
 
 // GetPerGpuAllocatableDevices() is called once upon startup. It performs device
 // discovery, and assembles the set of allocatable devices that will be
 // announced by this DRA driver. A list of GPU indices can optionally be
 // provided to limit the discovery to a set of physical GPUs.
-func (l deviceLib) GetPerGpuAllocatableDevices(indices ...int) (PerGPUMinorAllocatableDevices, error) {
+func (l deviceLib) GetPerGpuAllocatableDevices(indices ...int) (*PerGPUAllocatableDevices, error) {
 	klog.Infof("Traverse GPU devices")
 
 	shutdown, ret := l.ensureNVML()
@@ -234,7 +221,9 @@ func (l deviceLib) GetPerGpuAllocatableDevices(indices ...int) (PerGPUMinorAlloc
 	}
 	defer shutdown()
 
-	perGPUAllocatable := make(PerGPUMinorAllocatableDevices)
+	perGPUAllocatable := &PerGPUAllocatableDevices{
+		allocatablesMap: make(map[PCIBusID]AllocatableDevices),
+	}
 
 	err := l.VisitDevices(func(i int, d nvdev.Device) error {
 		if indices != nil && !slices.Contains(indices, i) {
@@ -260,45 +249,75 @@ func (l deviceLib) GetPerGpuAllocatableDevices(indices ...int) (PerGPUMinorAlloc
 
 		// Store gpuInfo object for later re-use (lookup by UUID).
 		l.gpuInfosByUUID[gpuInfo.UUID] = gpuInfo
-		l.gpuUUIDbyMinor[gpuInfo.minor] = gpuInfo.UUID
+		l.gpuUUIDbyPCIBusID[gpuInfo.pciBusID] = gpuInfo.UUID
 
 		if featuregates.Enabled(featuregates.HAMiCoreSupport) {
 			hamiDev := l.wrapHAMiCoreGpu(parentdev)
 			thisGPUAllocatable[hamiDev.CanonicalName()] = hamiDev
-			perGPUAllocatable[gpuInfo.minor] = thisGPUAllocatable
+			if err := perGPUAllocatable.AddGPUAllocatables(gpuInfo.pciBusID, thisGPUAllocatable); err != nil {
+				return fmt.Errorf("error adding allocatables for PCI bus ID %q: %w", gpuInfo.pciBusID, err)
+			}
 			return nil
 		}
 
 		if featuregates.Enabled(featuregates.DynamicMIG) {
-			// Best-effort handle cache warmup: store mapping between full-GPU
-			// UUID and NVML device handle in a map. Ignore failures.
-			if _, ret := l.DeviceGetHandleByUUID(gpuInfo.UUID); ret != nvml.SUCCESS {
-				klog.Warningf("DeviceGetHandleByUUIDCached failed: %s", ret)
-			}
-
-			// For this full device, inspect all MIG profiles and their possible
-			// placements. Side effect: this enriches `gpuInfo` with additional
-			// properties (such as the memory slice count, and the maximum
-			// capacities as reported by individual MIG profiles).
-			migspecs, err := l.inspectMigProfilesAndPlacements(gpuInfo, d)
+			dynamicMIGCapable, err := isDynamicMIGCapable(gpuInfo, d)
 			if err != nil {
-				return fmt.Errorf("error getting MIG info for GPU %v: %w", i, err)
+				return fmt.Errorf("error determining DynamicMIG support for GPU %v: %w", i, err)
 			}
 
-			// Announce the full physical GPU.
-			thisGPUAllocatable[gpuInfo.CanonicalName()] = parentdev
-
-			for _, migspec := range migspecs {
-				dev := &AllocatableDevice{
-					MigDynamic: migspec,
+			// gpuInfo.migEnabled is captured once during enumeration and is
+			// never re-read. The branches below rely on this snapshot:
+			// toggling MIG mode on Ampere requires a GPU reset that this
+			// plugin does not initiate, so within a single plugin lifetime
+			// the value cannot change underneath us. A future refactor that
+			// moves the migEnabled read past enumeration (or starts
+			// re-reading it) must reconsider these branches.
+			if dynamicMIGCapable {
+				// Best-effort handle cache warmup: store mapping between full-GPU
+				// UUID and NVML device handle in a map. Ignore failures.
+				if _, ret := l.DeviceGetHandleByUUID(gpuInfo.UUID); ret != nvml.SUCCESS {
+					klog.Warningf("DeviceGetHandleByUUID failed: %s", ret)
 				}
-				thisGPUAllocatable[migspec.CanonicalName()] = dev
+
+				// For this full device, inspect all MIG profiles and their possible
+				// placements. Side effect: this enriches `gpuInfo` with additional
+				// properties (such as the memory slice count, and the maximum
+				// capacities as reported by individual MIG profiles).
+				migspecs, err := l.inspectMigProfilesAndPlacements(gpuInfo, d)
+				if err != nil {
+					return fmt.Errorf("error getting MIG info for GPU %v: %w", i, err)
+				}
+
+				// When migEnabled is true, parentdev is intentionally NOT added
+				// to thisGPUAllocatable — the full GPU is not allocatable on
+				// Ampere when MIG cannot be toggled without a GPU reset. The
+				// per-GPU shared CounterSet that MIG partitions reference by
+				// name is still emitted by the ResourceSlice generators in
+				// driver.go, which derive the parent GpuInfo from
+				// MigDynamic.Parent when no full-GPU entry exists.
+
+				// We're inside the dynamicMIGCapable=true branch, which already excludes
+				// vGPUs masquerading as full GPUs, so supportsMIGModeToggle(d) here precisely means
+				// "non-vGPU Hopper+".
+				if !gpuInfo.migEnabled || supportsMIGModeToggle(d) {
+					thisGPUAllocatable[gpuInfo.CanonicalName()] = parentdev
+				}
+				for name, migspec := range migspecs {
+					dev := &AllocatableDevice{
+						MigDynamic: migspec,
+					}
+					thisGPUAllocatable[name] = dev
+				}
+
+				err = perGPUAllocatable.AddGPUAllocatables(gpuInfo.pciBusID, thisGPUAllocatable)
+				if err != nil {
+					return fmt.Errorf("error adding allocatables for PCI bus ID %q: %w", gpuInfo.pciBusID, err)
+				}
+
+				// Terminate this function -- this is mutually exclusive with static MIG and vfio/passthrough.
+				return nil
 			}
-
-			perGPUAllocatable[gpuInfo.minor] = thisGPUAllocatable
-
-			// Terminate this function -- this is mutually exclusive with static MIG and vfio/passthrough.
-			return nil
 		}
 
 		migdevs, err := l.discoverMigDevicesByGPU(gpuInfo)
@@ -318,7 +337,10 @@ func (l deviceLib) GetPerGpuAllocatableDevices(indices ...int) (PerGPUMinorAlloc
 			// physical GPU to be allocatable, and terminate discovery for this
 			// phyical GPU.
 			thisGPUAllocatable[gpuInfo.CanonicalName()] = parentdev
-			perGPUAllocatable[gpuInfo.minor] = thisGPUAllocatable
+			err = perGPUAllocatable.AddGPUAllocatables(gpuInfo.pciBusID, thisGPUAllocatable)
+			if err != nil {
+				return fmt.Errorf("error adding allocatables for PCI bus ID %q: %w", gpuInfo.pciBusID, err)
+			}
 			return nil
 		}
 
@@ -333,7 +355,11 @@ func (l deviceLib) GetPerGpuAllocatableDevices(indices ...int) (PerGPUMinorAlloc
 			klog.Warningf("Physical GPU %s has MIG mode enabled but no configured MIG devices", gpuInfo.CanonicalName())
 		}
 
-		perGPUAllocatable[gpuInfo.minor] = thisGPUAllocatable
+		err = perGPUAllocatable.AddGPUAllocatables(gpuInfo.pciBusID, thisGPUAllocatable)
+		if err != nil {
+			return fmt.Errorf("error adding allocatables for PCI bus ID %s: %w", gpuInfo.pciBusID, err)
+		}
+
 		return nil
 	})
 
@@ -344,8 +370,8 @@ func (l deviceLib) GetPerGpuAllocatableDevices(indices ...int) (PerGPUMinorAlloc
 	return perGPUAllocatable, nil
 }
 
-func (l deviceLib) discoverMigDevicesByGPU(gpuInfo *GpuInfo) (AllocatableDeviceList, error) {
-	var devices AllocatableDeviceList
+func (l deviceLib) discoverMigDevicesByGPU(gpuInfo *GpuInfo) ([]*AllocatableDevice, error) {
+	var devices []*AllocatableDevice
 	migs, err := l.getMigDevices(gpuInfo)
 	if err != nil {
 		return nil, fmt.Errorf("error getting MIG devices for GPU %q: %w", gpuInfo.CanonicalName(), err)
@@ -361,20 +387,20 @@ func (l deviceLib) discoverMigDevicesByGPU(gpuInfo *GpuInfo) (AllocatableDeviceL
 }
 
 // TODO: Need go-nvlib util for this.
-func (l deviceLib) discoverGPUByPCIBusID(pcieBusID string) (*AllocatableDevice, AllocatableDeviceList, error) {
+func (l deviceLib) discoverGPUByPCIBusID(pciBusID string) (*AllocatableDevice, []*AllocatableDevice, error) {
 	if err := l.Init(); err != nil {
 		return nil, nil, err
 	}
 	defer l.alwaysShutdown()
 
 	var gpu *AllocatableDevice
-	var migs AllocatableDeviceList
+	var migs []*AllocatableDevice
 	err := l.VisitDevices(func(i int, d nvdev.Device) error {
 		gpuPCIBusID, err := d.GetPCIBusID()
 		if err != nil {
-			return fmt.Errorf("error getting PCIe bus ID for device %d: %w", i, err)
+			return fmt.Errorf("error getting PCI bus ID for device %d: %w", i, err)
 		}
-		if gpuPCIBusID != pcieBusID {
+		if gpuPCIBusID != pciBusID {
 			return nil
 		}
 		gpuInfo, err := l.getGpuInfo(i, d)
@@ -405,7 +431,7 @@ func (l deviceLib) discoverVfioDevice(gpuInfo *GpuInfo) (*AllocatableDevice, err
 		return nil, fmt.Errorf("error getting GPU PCI devices: %w", err)
 	}
 	for idx, gpu := range gpus {
-		if gpu.Address != gpuInfo.pcieBusID {
+		if gpu.Address != gpuInfo.pciBusID {
 			continue
 		}
 		vfioDeviceInfo, err := l.getVfioDeviceInfo(idx, gpu)
@@ -417,7 +443,7 @@ func (l deviceLib) discoverVfioDevice(gpuInfo *GpuInfo) (*AllocatableDevice, err
 			Vfio: vfioDeviceInfo,
 		}, nil
 	}
-	return nil, fmt.Errorf("error discovering VFIO device by PCIe bus ID: %s", gpuInfo.pcieBusID)
+	return nil, fmt.Errorf("error discovering VFIO device by PCI bus ID: %s", gpuInfo.pciBusID)
 }
 
 // Tear down any MIG devices that are present and don't belong to completed
@@ -463,30 +489,45 @@ func (l deviceLib) obliterateStaleMIGDevices(expectedDeviceNames []DeviceName) e
 func (l deviceLib) getGpuInfo(index int, device nvdev.Device) (*GpuInfo, error) {
 	minor, ret := device.GetMinorNumber()
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting minor number for device %d: %v", index, ret)
+		return nil, fmt.Errorf("error getting minor number for device %d: %w", index, ret)
 	}
 	uuid, ret := device.GetUUID()
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting UUID for device %d: %v", index, ret)
+		return nil, fmt.Errorf("error getting UUID for device %d: %w", index, ret)
 	}
+
+	migCapable, err := device.IsMigCapable()
+	if err != nil {
+		return nil, fmt.Errorf("error checking MIG capability for device %d: %w", index, err)
+	}
+
 	migEnabled, err := device.IsMigEnabled()
 	if err != nil {
 		return nil, fmt.Errorf("error checking if MIG mode enabled for device %d: %w", index, err)
 	}
+
+	var memoryBytes *uint64
 	memory, ret := device.GetMemoryInfo()
-	if ret != nvml.SUCCESS {
-		if ret != nvml.ERROR_NOT_SUPPORTED || l.deviceMemoryBytes == 0 || !featuregates.Enabled(featuregates.HAMiCoreSupport) {
-			return nil, fmt.Errorf("error getting memory info for device %d: %w", index, ret)
+	switch ret {
+	case nvml.SUCCESS:
+		memoryBytes = &(memory.Total)
+	case nvml.ERROR_NOT_SUPPORTED:
+		if featuregates.Enabled(featuregates.HAMiCoreSupport) {
+			if memoryBytes, err = l.hamiMemoryFallback(index, uuid, migEnabled, ret); err != nil {
+				return nil, err
+			}
+			break
 		}
-		if migEnabled {
-			return nil, fmt.Errorf("GPU %d (%s): %w (NVML=%v fallbackBytes=%d migEnabled=%t)", index, uuid, errDeviceMemoryUnavailable, ret, l.deviceMemoryBytes, migEnabled)
-		}
-		memory.Total = l.deviceMemoryBytes
-		klog.Warningf("Using HAMi-Core memory fallback for GPU %d (%s): NVML=%v effectiveBytes=%d", index, uuid, ret, memory.Total)
+		memoryBytes = nil
+		klog.Warningf("ignoring %v for getting memory info for device %d", ret, index)
+	default:
+		return nil, fmt.Errorf("error getting memory info for device %d: %w", index, ret)
+
 	}
+
 	productName, ret := device.GetName()
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting product name for device %d: %v", index, ret)
+		return nil, fmt.Errorf("error getting product name for device %d: %w", index, ret)
 	}
 	architecture, err := device.GetArchitectureAsString()
 	if err != nil {
@@ -502,15 +543,15 @@ func (l deviceLib) getGpuInfo(index int, device nvdev.Device) (*GpuInfo, error) 
 	}
 	driverVersion, ret := l.nvmllib.SystemGetDriverVersion()
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting driver version: %w", err)
+		return nil, fmt.Errorf("error getting driver version: %w", ret)
 	}
 	cudaDriverVersion, ret := l.nvmllib.SystemGetCudaDriverVersion()
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting CUDA driver version: %w", err)
+		return nil, fmt.Errorf("error getting CUDA driver version: %w", ret)
 	}
-	pcieBusID, err := device.GetPCIBusID()
+	pciBusID, err := device.GetPCIBusID()
 	if err != nil {
-		return nil, fmt.Errorf("error getting PCIe bus ID for device %d: %w", index, err)
+		return nil, fmt.Errorf("error getting PCI bus ID for device %d: %w", index, err)
 	}
 
 	// Get the memory-addressing mode supported by the device.
@@ -519,23 +560,32 @@ func (l deviceLib) getGpuInfo(index int, device nvdev.Device) (*GpuInfo, error) 
 	//   - ATS  (Address Translation Service)
 	//   - None (Supported by the platform but currently inactive)
 	//   - ""   (Not supported by the platform)
-	// nvmlDeviceGetAddressingMode was introduced after driver 570.x; skip on
-	// older drivers to avoid a dynamic-linker crash at first call.
 	var addressingMode *string
-	if C.nvmlAddressingModeAvailable() != 0 {
-		if mode, err := device.GetAddressingModeAsString(); err != nil {
-			klog.Warningf("error getting addressing mode for device %d, continuing without attribute: %v", index, err)
-		} else if mode != "" {
-			addressingMode = &mode
-		}
+	if mode, err := device.GetAddressingModeAsString(); err != nil {
+		klog.Warningf("error getting addressing mode for device %d, continuing without attribute: %v", index, err)
+	} else if mode != "" {
+		addressingMode = &mode
 	}
 
+	var pciBusIDAttr *deviceattribute.DeviceAttribute
+	attr, err := deviceattribute.GetPCIBusIDAttribute(pciBusID)
+	if err != nil {
+		return nil, fmt.Errorf("error getting PCI bus ID for device %d: %w", index, err)
+	}
+	pciBusIDAttr = &attr
+
 	var pcieRootAttr *deviceattribute.DeviceAttribute
-	if attr, err := deviceattribute.GetPCIeRootAttributeByPCIBusID(pcieBusID); err == nil {
+	var machineModifiers []deviceattribute.MachineModifier
+	if l.sysfsRoot != "" {
+		machineModifiers = append(machineModifiers, deviceattribute.WithFSFromRoot(l.sysfsRoot))
+	}
+	if attr, err := deviceattribute.GetPCIeRootAttributeByPCIBusID(pciBusID, machineModifiers...); err == nil {
 		pcieRootAttr = &attr
 	} else {
 		klog.Warningf("error getting PCIe root for device %d, continuing without attribute: %v", index, err)
 	}
+
+	numaNodeAttr := discoverNUMANodeAttribute(pciBusID)
 
 	var migProfiles []*MigProfileInfo
 	for i := 0; i < nvml.GPU_INSTANCE_PROFILE_COUNT; i++ {
@@ -594,88 +644,122 @@ func (l deviceLib) getGpuInfo(index int, device nvdev.Device) (*GpuInfo, error) 
 		UUID:                  uuid,
 		nvmlIndex:             index,
 		minor:                 minor,
+		migCapable:            migCapable,
 		migEnabled:            migEnabled,
-		memoryBytes:           memory.Total,
+		memoryBytes:           memoryBytes,
 		productName:           productName,
 		brand:                 brand,
 		architecture:          architecture,
 		cudaComputeCapability: cudaComputeCapability,
 		driverVersion:         driverVersion,
 		cudaDriverVersion:     fmt.Sprintf("%v.%v", cudaDriverVersion/1000, (cudaDriverVersion%1000)/10),
-		pcieBusID:             pcieBusID,
+		pciBusID:              pciBusID,
+		pciBusIDAttr:          pciBusIDAttr,
 		pcieRootAttr:          pcieRootAttr,
+		numaNodeAttr:          numaNodeAttr,
 		migProfiles:           migProfiles,
-		health:                Healthy,
 		addressingMode:        addressingMode,
+	}
+
+	if featuregates.Enabled(featuregates.FabricManagerPartitioning) {
+		if moduleID, ret := device.GetModuleId(); ret == nvml.SUCCESS {
+			gpuInfo.gpuModuleID = moduleID
+		} else {
+			klog.V(4).Infof("GPU %s: could not resolve gpuModuleID from NVML: %v", gpuInfo.CanonicalName(), ret)
+		}
 	}
 
 	return gpuInfo, nil
 }
 
-func (l deviceLib) enumerateGpuPciDevices(devs PerGPUMinorAllocatableDevices) (PerGPUMinorAllocatableDevices, error) {
-	perGPUAllocatable := make(PerGPUMinorAllocatableDevices)
-
-	// Input `devs` contains all devices discovered for announcement so far,
-	// grouped by GPU minor. Flatten input (`devs`) into a list.
-	all := make(AllocatableDevices)
-	for _, devices := range perGPUAllocatable {
-		maps.Copy(all, devices)
-	}
-
+func (l deviceLib) enumerateGpuVfioDevices(perGPUAllocatable *PerGPUAllocatableDevices) error {
 	// Discover PCI devices.
 	gpuPciDevices, err := l.nvpci.GetGPUs()
 	if err != nil {
-		return nil, fmt.Errorf("error getting GPU PCI devices: %w", err)
+		return fmt.Errorf("error getting GPU PCI devices: %w", err)
 	}
 
 	// For each discovered PCI device, look up the corresponding full-GPU-device
-	// from `adevs`. Construct a corresponding new `AllocatableDevice` object.
+	// and construct a corresponding new `AllocatableDevice` object.
 	for idx, pci := range gpuPciDevices {
-		thisGPUAllocatable := make(AllocatableDevices)
-		parent := all.GetGPUByPCIeBusID(pci.Address)
+		klog.Infof("Adding VFIO device for discovered GPU PCI device: %s", pci.Address)
 
-		if parent == nil || !parent.Gpu.vfioEnabled {
+		parent := perGPUAllocatable.GetGPUDeviceByPCIBusID(pci.Address)
+		if parent != nil && !parent.Gpu.vfioEnabled {
+			klog.Infof("Skipping VFIO device for discovered GPU PCI device: %s, vfio is not enabled", pci.Address)
 			continue
 		}
 
 		vfioDeviceInfo, err := l.getVfioDeviceInfo(idx, pci)
 		if err != nil {
-			return nil, fmt.Errorf("error getting GPU info from PCI device: %w", err)
+			return fmt.Errorf("error getting GPU info from PCI device: %w", err)
 		}
-		vfioDeviceInfo.parent = parent.Gpu
 
-		thisGPUAllocatable[vfioDeviceInfo.CanonicalName()] = &AllocatableDevice{
+		if parent != nil {
+			vfioDeviceInfo.parent = parent.Gpu
+		} else {
+			// Its likely that the parent is nil because the GPU is prepared in passthrough mode.
+			klog.V(4).Infof("Skipping association with parent GPU device for VFIO device: %s", pci.Address)
+		}
+
+		allocatableDevice := &AllocatableDevice{
 			Vfio: vfioDeviceInfo,
 		}
-
-		perGPUAllocatable[parent.Gpu.minor] = thisGPUAllocatable
+		err = perGPUAllocatable.AddAllocatableDevice(allocatableDevice)
+		if err != nil {
+			return fmt.Errorf("error adding GPU VFIO device: %w", err)
+		}
 	}
 
-	return perGPUAllocatable, nil
+	return nil
 }
 
 func (l deviceLib) getVfioDeviceInfo(idx int, device *nvpci.NvidiaPCIDevice) (*VfioDeviceInfo, error) {
+	iommuFDEnabled, err := checkIommuFDEnabled(l.hostRoot)
+	if err != nil {
+		return nil, fmt.Errorf("error checking if IOMMUFD is supported: %w", err)
+	}
+
+	var pciBusIDAttr *deviceattribute.DeviceAttribute
+	attr, err := deviceattribute.GetPCIBusIDAttribute(device.Address)
+	if err != nil {
+		return nil, fmt.Errorf("error getting PCI bus ID for device %q: %w", device.Address, err)
+	}
+	pciBusIDAttr = &attr
+
 	var pcieRootAttr *deviceattribute.DeviceAttribute
-	attr, err := deviceattribute.GetPCIeRootAttributeByPCIBusID(device.Address)
-	if err == nil {
+	if attr, err := deviceattribute.GetPCIeRootAttributeByPCIBusID(device.Address); err == nil {
 		pcieRootAttr = &attr
 	} else {
-		klog.Warningf("error getting PCIe root for device %s, continuing without attribute: %v", device.Address, err)
+		klog.Warningf("error getting PCIe root for device %q, continuing without attribute: %v", device.Address, err)
 	}
+
+	numaNodeAttr := discoverNUMANodeAttribute(device.Address)
 
 	_, memoryBytes := device.Resources.GetTotalAddressableMemory(true)
 
+	vfioModule, err := l.nvpasst.FindBestVFIOVariant(device.Address)
+	if err != nil {
+		return nil, fmt.Errorf("error finding best VFIO driver for device %q: %w", device.Address, err)
+	}
+
+	// Generate a unique UUID for the VFIO device based on the PCI bus ID.
+	// This will always map to the same PCI bus ID.
+	deviceUUID := uuid.NewSHA1(uuid.NameSpaceDNS, []byte(device.Address)).String()
 	vfioDeviceInfo := &VfioDeviceInfo{
-		UUID:                   uuid.NewSHA1(uuid.NameSpaceDNS, []byte(device.Address)).String(),
+		UUID:                   deviceUUID,
 		index:                  idx,
 		productName:            device.DeviceName,
-		pcieBusID:              device.Address,
+		PciBusID:               device.Address,
+		pciBusIDAttr:           pciBusIDAttr,
 		pcieRootAttr:           pcieRootAttr,
 		deviceID:               fmt.Sprintf("0x%04x", device.Device),
 		vendorID:               fmt.Sprintf("0x%04x", device.Vendor),
-		numaNode:               device.NumaNode,
+		numaNodeAttr:           numaNodeAttr,
 		iommuGroup:             device.IommuGroup,
+		iommuFDEnabled:         iommuFDEnabled,
 		addressableMemoryBytes: memoryBytes,
+		vfioModule:             vfioModule,
 	}
 
 	return vfioDeviceInfo, nil
@@ -694,38 +778,38 @@ func (l deviceLib) getMigDevices(gpuInfo *GpuInfo) (map[string]*MigDeviceInfo, e
 
 	device, ret := l.DeviceGetHandleByUUID(gpuInfo.UUID)
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting GPU device handle: %v", ret)
+		return nil, fmt.Errorf("error getting GPU device handle: %w", ret)
 	}
 
 	infos := make(map[string]*MigDeviceInfo)
 	err := walkMigDevices(device, func(i int, migDevice nvml.Device) error {
 		giID, ret := migDevice.GetGpuInstanceId()
 		if ret != nvml.SUCCESS {
-			return fmt.Errorf("error getting GPU instance ID for MIG device: %v", ret)
+			return fmt.Errorf("error getting GPU instance ID for MIG device: %w", ret)
 		}
 		gi, ret := device.GetGpuInstanceById(giID)
 		if ret != nvml.SUCCESS {
-			return fmt.Errorf("error getting GPU instance for '%v': %v", giID, ret)
+			return fmt.Errorf("error getting GPU instance for '%v': %w", giID, ret)
 		}
 		giInfo, ret := gi.GetInfo()
 		if ret != nvml.SUCCESS {
-			return fmt.Errorf("error getting GPU instance info for '%v': %v", giID, ret)
+			return fmt.Errorf("error getting GPU instance info for '%v': %w", giID, ret)
 		}
 		ciID, ret := migDevice.GetComputeInstanceId()
 		if ret != nvml.SUCCESS {
-			return fmt.Errorf("error getting Compute instance ID for MIG device: %v", ret)
+			return fmt.Errorf("error getting Compute instance ID for MIG device: %w", ret)
 		}
 		ci, ret := gi.GetComputeInstanceById(ciID)
 		if ret != nvml.SUCCESS {
-			return fmt.Errorf("error getting Compute instance for '%v': %v", ciID, ret)
+			return fmt.Errorf("error getting Compute instance for '%v': %w", ciID, ret)
 		}
 		ciInfo, ret := ci.GetInfo()
 		if ret != nvml.SUCCESS {
-			return fmt.Errorf("error getting Compute instance info for '%v': %v", ciID, ret)
+			return fmt.Errorf("error getting Compute instance info for '%v': %w", ciID, ret)
 		}
 		uuid, ret := migDevice.GetUUID()
 		if ret != nvml.SUCCESS {
-			return fmt.Errorf("error getting UUID for MIG device: %v", ret)
+			return fmt.Errorf("error getting UUID for MIG device: %w", ret)
 		}
 
 		var migProfile *MigProfileInfo
@@ -774,9 +858,6 @@ func (l deviceLib) getMigDevices(gpuInfo *GpuInfo) (map[string]*MigDeviceInfo, e
 			gIInfo:         &giInfo,
 			ciProfileInfo:  ciProfileInfo,
 			cIInfo:         &ciInfo,
-			pcieBusID:      gpuInfo.pcieBusID,
-			pcieRootAttr:   gpuInfo.pcieRootAttr,
-			health:         Healthy,
 		}
 		return nil
 	})
@@ -794,7 +875,7 @@ func (l deviceLib) getMigDevices(gpuInfo *GpuInfo) (map[string]*MigDeviceInfo, e
 func walkMigDevices(d nvml.Device, f func(i int, d nvml.Device) error) error {
 	count, ret := nvml.Device(d).GetMaxMigDeviceCount()
 	if ret != nvml.SUCCESS {
-		return fmt.Errorf("error getting max MIG device count: %v", ret)
+		return fmt.Errorf("error getting max MIG device count: %w", ret)
 	}
 
 	for i := 0; i < count; i++ {
@@ -806,7 +887,7 @@ func walkMigDevices(d nvml.Device, f func(i int, d nvml.Device) error) error {
 			continue
 		}
 		if ret != nvml.SUCCESS {
-			return fmt.Errorf("error getting MIG device handle at index '%v': %v", i, ret)
+			return fmt.Errorf("error getting MIG device handle at index '%v': %w", i, ret)
 		}
 		err := f(i, device)
 		if err != nil {
@@ -906,14 +987,17 @@ func (l deviceLib) DeviceGetHandleByUUID(uuid string) (nvml.Device, nvml.Return)
 // Assume long-lived NVML session.
 func (l deviceLib) createMigDevice(migspec *MigSpec) (*MigDeviceInfo, error) {
 	gpu := migspec.Parent
-	profile := migspec.Profile
+	err := migspec.validateMigProfiles()
+	if err != nil {
+		return nil, fmt.Errorf("error validating MIG profiles for mig device %s: %w", migspec.CanonicalName(), err)
+	}
 	placement := &migspec.Placement
 
 	tdhbu0 := time.Now()
 	// Without handle caching, I've seen this to take up O(10 s).
 	device, ret := l.DeviceGetHandleByUUID(gpu.UUID)
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting GPU device handle: %v", ret)
+		return nil, fmt.Errorf("error getting GPU device handle: %w", ret)
 	}
 	klog.V(7).Infof("t_prep_create_mig_dev_get_dev_handle %.3f s", time.Since(tdhbu0).Seconds())
 
@@ -945,19 +1029,21 @@ func (l deviceLib) createMigDevice(migspec *MigSpec) (*MigDeviceInfo, error) {
 		if ret != nvml.SUCCESS {
 			// activationStatus would return the appropriate error code upon unsuccessful activation
 			klog.Warningf("%s: SetMigMode activationStatus (device %s): %s", logpfx, gpu.String(), activationStatus)
-			return nil, fmt.Errorf("error enabling MIG mode for device %s: %v", gpu.String(), ret)
+			return nil, fmt.Errorf("error enabling MIG mode for device %s: %w", gpu.String(), ret)
 		}
 		klog.V(1).Infof("%s: MIG mode now enabled for device %s, t_enable_mig %.3f s", logpfx, gpu.String(), time.Since(tem0).Seconds())
 	} else {
 		klog.V(6).Infof("%s: MIG mode already enabled for device %s", logpfx, gpu.String())
 	}
 
-	profileInfo := profile.GetInfo()
+	// All candidate MIG profiles only differ by CI profile.
+	giProfileID := migspec.CandidateProfiles[0].GetInfo().GIProfileID
+	profileName := migspec.CandidateProfiles[0].String()
 
 	tcgigi0 := time.Now()
-	giProfileInfo, ret := device.GetGpuInstanceProfileInfo(profileInfo.GIProfileID)
+	giProfileInfo, ret := device.GetGpuInstanceProfileInfo(giProfileID)
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting GPU instance profile info for '%v': %v", profile, ret)
+		return nil, fmt.Errorf("error getting GPU instance profile info for %q: %w", profileName, ret)
 	}
 
 	gi, ret := device.CreateGpuInstanceWithPlacement(&giProfileInfo, placement)
@@ -973,44 +1059,43 @@ func (l deviceLib) createMigDevice(migspec *MigSpec) (*MigDeviceInfo, error) {
 	// for now, just return an error without distinguishing "already exists"
 	// from any other type of fault.
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error creating GPU instance for '%s': %v", migspec.CanonicalName(), ret)
+		return nil, fmt.Errorf("error creating GPU instance for %q: %w", migspec.CanonicalName(), ret)
 	}
 
 	giInfo, ret := gi.GetInfo()
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting GPU instance info for '%s': %v", migspec.CanonicalName(), ret)
+		return nil, fmt.Errorf("error getting GPU instance info for %q: %w", migspec.CanonicalName(), ret)
 	}
 
-	ciProfileInfo, ret := gi.GetComputeInstanceProfileInfo(profileInfo.CIProfileID, profileInfo.CIEngProfileID)
-	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting Compute instance profile info for '%v': %v", profile, ret)
+	ciProfileInfo, err := l.selectCIProfile(gi, migspec.CandidateProfiles)
+	if err != nil {
+		return nil, fmt.Errorf("error selecting valid CI profile for %q: %w", profileName, err)
 	}
 
 	ci, ret := gi.CreateComputeInstance(&ciProfileInfo)
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error creating Compute instance for '%v': %v", profile, ret)
+		return nil, fmt.Errorf("error creating Compute instance for %q: %w", profileName, ret)
 	}
 
 	ciInfo, ret := ci.GetInfo()
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting GPU instance info for '%v': %v", profile, ret)
+		return nil, fmt.Errorf("error getting GPU instance info for %q: %w", profileName, ret)
 	}
 	klog.V(6).Infof("t_prep_create_mig_dev_cigi %.3f s", time.Since(tcgigi0).Seconds())
 
-	// Note(JP): for obtaining the UUID of the just-created MIG device, some
-	// algorithms walk through all MIG devices on the parent GPU to identify the
-	// one that matches the CIID and GIID of the MIG device that was just
-	// created. While that is correct, I measured that the time spent in NVML
-	// API calls for 'walking all MIG devices' under load under can easily be
-	// O(10 s). The UUID can also be obtained by first getting the MIG device
-	// handle from the CI and then calling GetUUID() on that handle. A MIG
-	// device handle maps 1:1 to a CI in NVML, so once the CI is known, the MIG
-	// device handle and its UUID can be retrieved directly without scanning
-	// through indices.
-	uuid, ret := ciInfo.Device.GetUUID()
-	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("error getting UUID from CI info/device for CI %d: %v", ciInfo.Id, ret)
+	// Obtain the UUID of the just-created MIG device. Note that
+	// `ciInfo.Device` is the handle of the *parent* GPU (NVML documents
+	// `nvmlComputeInstanceInfo_t.device` as "Parent device"), so calling
+	// GetUUID() on it returns the parent GPU's UUID -- not the MIG device's.
+	// NVML has no direct CI -> MIG device handle lookup; walk the parent's MIG
+	// device handles (at most GetMaxMigDeviceCount(), e.g. 7) and match on
+	// GI/CI ID. Reuse the parent handle obtained above to keep this cheap.
+	tmuuid0 := time.Now()
+	uuid, err := getMigDeviceUUID(device, int(giInfo.Id), int(ciInfo.Id))
+	if err != nil {
+		return nil, fmt.Errorf("error getting MIG device UUID for GI %d / CI %d: %w", giInfo.Id, ciInfo.Id, err)
 	}
+	klog.V(7).Infof("t_prep_create_mig_dev_get_mig_uuid %.3f s", time.Since(tmuuid0).Seconds())
 
 	// This now probably needs consolidation with the new types MigLiveTuple and
 	// MigSpecTuple. Things get confusing.
@@ -1020,7 +1105,7 @@ func (l deviceLib) createMigDevice(migspec *MigSpec) (*MigDeviceInfo, error) {
 		GIID:           int(giInfo.Id),
 		ParentMinor:    gpu.minor,
 		ParentUUID:     gpu.UUID,
-		Profile:        profile.String(),
+		Profile:        profileName,
 		PlacementStart: int(placement.Start),
 		PlacementSize:  int(placement.Size),
 		GiProfileID:    int(giProfileInfo.Id),
@@ -1031,6 +1116,85 @@ func (l deviceLib) createMigDevice(migspec *MigSpec) (*MigDeviceInfo, error) {
 
 	klog.V(6).Infof("%s: MIG device created on %s: %+v", logpfx, gpu.String(), migDevInfo.LiveTuple())
 	return migDevInfo, nil
+}
+
+// getMigDeviceUUID returns the UUID of the MIG device that corresponds to the
+// GPU instance `giID` and compute instance `ciID` on the `parent` GPU. It walks
+// the parent's MIG device handles and matches on GI/CI ID.
+func getMigDeviceUUID(parent nvml.Device, giID, ciID int) (string, error) {
+	count, ret := parent.GetMaxMigDeviceCount()
+	if ret != nvml.SUCCESS {
+		return "", fmt.Errorf("error getting max MIG device count: %w", ret)
+	}
+	for i := range count {
+		migHandle, ret := parent.GetMigDeviceHandleByIndex(i)
+		if ret != nvml.SUCCESS {
+			if ret != nvml.ERROR_NOT_FOUND {
+				klog.Warningf("getMigDeviceUUID: GetMigDeviceHandleByIndex(%d) failed: %v", i, ret)
+			}
+			// Slot empty or invalid.
+			continue
+		}
+		gi, ret := migHandle.GetGpuInstanceId()
+		if ret != nvml.SUCCESS {
+			klog.Warningf("getMigDeviceUUID: GetGpuInstanceId() at MIG index %d failed: %v", i, ret)
+			continue
+		}
+		if gi != giID {
+			continue
+		}
+		ci, ret := migHandle.GetComputeInstanceId()
+		if ret != nvml.SUCCESS {
+			klog.Warningf("getMigDeviceUUID: GetComputeInstanceId() at MIG index %d (GI %d) failed: %v", i, gi, ret)
+			continue
+		}
+		if ci != ciID {
+			continue
+		}
+		uuid, ret := migHandle.GetUUID()
+		if ret != nvml.SUCCESS {
+			return "", fmt.Errorf("error getting UUID of MIG device at index %d (GI %d, CI %d): %w", i, giID, ciID, ret)
+		}
+		return uuid, nil
+	}
+	return "", fmt.Errorf("no MIG device found for GI %d / CI %d", giID, ciID)
+}
+
+// Select the CI profile with the highest number of multiprocessors.
+// During dynamic MIG discovery, we may have multiple CI profiles with the same name and number of slices but
+// differ in their profile IDs. We dont know if the CI profiles are supported until we have the GI created.
+// So we pick the CI profile with the highest number of multiprocessors after filtering by valid profiles.
+func (l deviceLib) selectCIProfile(gi nvml.GpuInstance, profiles []nvdev.MigProfile) (nvml.ComputeInstanceProfileInfo, error) {
+	validCIProfiles := make([]nvml.ComputeInstanceProfileInfo, 0)
+	for _, profile := range profiles {
+		info := profile.GetInfo()
+		ciProfileInfo, ret := gi.GetComputeInstanceProfileInfo(info.CIProfileID, info.CIEngProfileID)
+		if ret == nvml.ERROR_NOT_SUPPORTED {
+			klog.V(6).Infof("CI profile id %d not supported for MIG profile %q, skipping", info.CIProfileID, profile.String())
+			continue
+		}
+		if ret == nvml.ERROR_INVALID_ARGUMENT {
+			klog.V(6).Infof("CI profile id %d is invalid for MIG profile %q, skipping", info.CIProfileID, profile.String())
+			continue
+		}
+		if ret != nvml.SUCCESS {
+			return nvml.ComputeInstanceProfileInfo{}, fmt.Errorf("error getting Compute instance profile info for %q: %w", profile.String(), ret)
+		}
+		validCIProfiles = append(validCIProfiles, ciProfileInfo)
+	}
+	if len(validCIProfiles) == 0 {
+		return nvml.ComputeInstanceProfileInfo{}, fmt.Errorf("no valid CI profiles found for MIG profile %q", profiles[0].String())
+	}
+
+	// Order the CI profiles by the number of multiprocessors in descending order.
+	slices.SortFunc(validCIProfiles, func(a, b nvml.ComputeInstanceProfileInfo) int {
+		return cmp.Compare(b.MultiprocessorCount, a.MultiprocessorCount)
+	})
+	// If there were multiple CI profiles with the same number of SMs, we
+	// always pick the one with the lowest profile ID here as that's the order
+	// in which we enumerate the candidate profiles in `VisitMigProfiles`.
+	// Sorting does not the change relative ordering for these profiles.
+	return validCIProfiles[0], nil
 }
 
 // Assume long-lived NVML session.
@@ -1045,7 +1209,7 @@ func (l deviceLib) deleteMigDevice(miglt *MigLiveTuple) error {
 
 	parentNvmlDev, ret := l.DeviceGetHandleByUUID(parentUUID)
 	if ret != nvml.SUCCESS {
-		return fmt.Errorf("error getting device from UUID '%v': %v", parentUUID, ret)
+		return fmt.Errorf("error getting device from UUID '%v': %w", parentUUID, ret)
 	}
 
 	// The order of destroying 1) compute instance and 2) GPU instance matters.
@@ -1064,7 +1228,7 @@ func (l deviceLib) deleteMigDevice(miglt *MigLiveTuple) error {
 
 	// UNINITIALIZED, INVALID_ARGUMENT, NO_PERMISSION
 	if gires != nvml.SUCCESS && gires != nvml.ERROR_NOT_FOUND {
-		return fmt.Errorf("error getting GPU instance handle for MIG device: %v", ret)
+		return fmt.Errorf("error getting GPU instance handle for MIG device: %w", ret)
 	}
 
 	if gires == nvml.ERROR_NOT_FOUND {
@@ -1099,17 +1263,17 @@ func (l deviceLib) deleteMigDevice(miglt *MigLiveTuple) error {
 	// INVALID_ARGUMENT, NO_PERMISSION: for those three, it's worth erroring out
 	// here (to be retried later).
 	if cires != nvml.SUCCESS && cires != nvml.ERROR_NOT_FOUND {
-		return fmt.Errorf("error getting Compute instance handle for MIG device %s: %v", migStr, ret)
+		return fmt.Errorf("error getting Compute instance handle for MIG device %s: %w", migStr, ret)
 	}
 
 	// A previous, partial cleanup may actually have already deleted that. Seen
 	// in practice. Ignore, and proceed with deleting GPU instance below.
 	if cires == nvml.ERROR_NOT_FOUND {
-		klog.Infof("Delete %s: CI not found, ignore", migStr)
+		klog.V(6).Infof("Delete %s: CI not found, ignore", migStr)
 	} else {
 		ret := ci.Destroy()
 		if ret != nvml.SUCCESS {
-			return fmt.Errorf("error destroying Compute instance: %v", ret)
+			return fmt.Errorf("error destroying Compute instance: %w", ret)
 		}
 	}
 
@@ -1123,7 +1287,7 @@ func (l deviceLib) deleteMigDevice(miglt *MigLiveTuple) error {
 	// out after 10 seconds, when requests pile up.
 	ret = gi.Destroy()
 	if ret != nvml.SUCCESS {
-		return fmt.Errorf("error destroying GPU Instance: %v", ret)
+		return fmt.Errorf("error destroying GPU Instance: %w", ret)
 	}
 	klog.V(6).Infof("t_delete_mig_device %.3f s", time.Since(t0).Seconds())
 
@@ -1152,6 +1316,13 @@ func (l deviceLib) maybeDisableMigMode(uuid string, nvmldev nvml.Device) error {
 		return nil
 	}
 
+	// On Ampere/A100, SetMigMode sets a pending mode that requires a GPU reset to activate — leave MIG enabled.
+	if !supportsMIGModeToggle(nvmldev) {
+		klog.V(6).Infof("GPU %s (%s): skipping MIG mode disable (architecture does not support reset-less MIG toggling)",
+			gpu.String(), gpu.architecture)
+		return nil
+	}
+
 	klog.V(6).Infof("Attempting to disable MIG mode for device %s", gpu.String())
 	t0 := time.Now()
 	ret, activationStatus := nvmldev.SetMigMode(nvml.DEVICE_MIG_DISABLE)
@@ -1162,7 +1333,7 @@ func (l deviceLib) maybeDisableMigMode(uuid string, nvmldev nvml.Device) error {
 		// We could also log this as an error and proceed, and hope for the
 		// state machine to clean this up in the future. Probably not a good
 		// idea.
-		return fmt.Errorf("error disabling MIG mode for device %s: %v", gpu.String(), ret)
+		return fmt.Errorf("error disabling MIG mode for device %s: %w", gpu.String(), ret)
 	}
 	// Note: when we're here, disabling MIG mode might still have failed.
 	// `activationStatus` may reflect "in use by another client".
@@ -1173,22 +1344,18 @@ func (l deviceLib) maybeDisableMigMode(uuid string, nvmldev nvml.Device) error {
 // Returns a flat list of all possible physical MIG configurations for a
 // specific GPU. Specifically, this discovers all possible profiles, and then
 // then determines the possible placements for each profile.
-func (l deviceLib) inspectMigProfilesAndPlacements(gpuInfo *GpuInfo, device nvdev.Device) ([]*MigSpec, error) {
-	var infos []*MigSpec
-
+func (l deviceLib) inspectMigProfilesAndPlacements(gpuInfo *GpuInfo, device nvdev.Device) (map[string]*MigSpec, error) {
 	maxCapacities := make(PartCapacityMap)
 	maxMemSlicesConsumed := 0
 
+	migSpecs := make(map[string]*MigSpec)
 	err := device.VisitMigProfiles(func(migProfile nvdev.MigProfile) error {
-		if migProfile.GetInfo().C != migProfile.GetInfo().G {
+		info := migProfile.GetInfo()
+		if info.C != info.G {
 			return nil
 		}
 
-		if migProfile.GetInfo().CIProfileID == nvml.COMPUTE_INSTANCE_PROFILE_1_SLICE_REV1 {
-			return nil
-		}
-
-		giProfileInfo, ret := device.GetGpuInstanceProfileInfo(migProfile.GetInfo().GIProfileID)
+		giProfileInfo, ret := device.GetGpuInstanceProfileInfo(info.GIProfileID)
 		if ret == nvml.ERROR_NOT_SUPPORTED {
 			return nil
 		}
@@ -1212,12 +1379,16 @@ func (l deviceLib) inspectMigProfilesAndPlacements(gpuInfo *GpuInfo, device nvde
 
 		for _, giPlacement := range giPlacements {
 			mi := &MigSpec{
-				Parent:        gpuInfo,
-				Profile:       migProfile,
-				GIProfileInfo: giProfileInfo,
-				Placement:     giPlacement,
+				Parent:            gpuInfo,
+				CandidateProfiles: []nvdev.MigProfile{migProfile},
+				GIProfileInfo:     giProfileInfo,
+				Placement:         giPlacement,
 			}
-			infos = append(infos, mi)
+			if _, ok := migSpecs[mi.CanonicalName()]; !ok {
+				migSpecs[mi.CanonicalName()] = mi
+			} else {
+				migSpecs[mi.CanonicalName()].CandidateProfiles = append(migSpecs[mi.CanonicalName()].CandidateProfiles, mi.CandidateProfiles...)
+			}
 
 			// Assume that the largest MIG profile consumes all memory slices,
 			// and hence we can infer the memory slice count by looking at the
@@ -1227,7 +1398,7 @@ func (l deviceLib) inspectMigProfilesAndPlacements(gpuInfo *GpuInfo, device nvde
 			// Across all MIG profiles, identify the largest value for each
 			// capacity dimension. They probably all corresponding to the same
 			// profile.
-			caps := mi.PartCapacities()
+			caps := mi.Capacities()
 			for name, cap := range caps {
 				setMax(maxCapacities, name, cap)
 			}
@@ -1247,7 +1418,7 @@ func (l deviceLib) inspectMigProfilesAndPlacements(gpuInfo *GpuInfo, device nvde
 	// profile seen consumes all memory slices; equate maxMemSlicesConsumed =
 	// memSliceCount.
 	gpuInfo.AddDetailAfterWalkingMigProfiles(maxCapacities, maxMemSlicesConsumed)
-	return infos, nil
+	return migSpecs, nil
 }
 
 // FindMigDevBySpec() tests if a MIG device defined by the provided
@@ -1256,7 +1427,21 @@ func (l deviceLib) inspectMigProfilesAndPlacements(gpuInfo *GpuInfo, device nvde
 // if an NVML API call fails along the way, a nil pointer and a non-nil error is
 // returned.
 func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
-	parentUUID := l.gpuUUIDbyMinor[ms.ParentMinor]
+	var parentUUID string
+	parentPCIBusID := ms.ParentPCIBusID
+	// This may be unset if the mig spec was constructed from the
+	// allocated device name.
+	if ms.ParentPCIBusID == "" {
+		gpuInfo, err := l.getGpuInfoByMinor(ms.ParentMinor)
+		if err != nil {
+			return nil, err
+		}
+		parentUUID = gpuInfo.UUID
+		parentPCIBusID = gpuInfo.pciBusID
+	} else {
+		parentUUID = l.gpuUUIDbyPCIBusID[parentPCIBusID]
+	}
+
 	parent, ret := l.DeviceGetHandleByUUID(parentUUID)
 	if ret != nvml.SUCCESS {
 		return nil, fmt.Errorf("could not get device handle by UUID for %s", parentUUID)
@@ -1267,24 +1452,24 @@ func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
 	for i := range count {
 		migHandle, ret := parent.GetMigDeviceHandleByIndex(i)
 		if ret != nvml.SUCCESS {
-			klog.Infof("GetMigDeviceHandleByIndex ret not success")
+			klog.V(7).Infof("GetMigDeviceHandleByIndex ret not success")
 			// Slot empty or invalid: treat as device does not currently exist.
 			continue
 		}
 
 		giId, ret := migHandle.GetGpuInstanceId()
 		if ret != nvml.SUCCESS {
-			return nil, fmt.Errorf("failed to get GI ID: %v", ret)
+			return nil, fmt.Errorf("failed to get GI ID: %w", ret)
 		}
 
 		giHandle, ret := parent.GetGpuInstanceById(giId)
 		if ret != nvml.SUCCESS {
-			return nil, fmt.Errorf("failed to get GI handle for ID %d: %v", giId, ret)
+			return nil, fmt.Errorf("failed to get GI handle for ID %d: %w", giId, ret)
 		}
 
 		giInfo, ret := giHandle.GetInfo()
 		if ret != nvml.SUCCESS {
-			return nil, fmt.Errorf("failed to get GI info: %v", ret)
+			return nil, fmt.Errorf("failed to get GI info: %w", ret)
 		}
 
 		klog.V(7).Infof("FindMigDevBySpec: saw MIG dev with profile id %d and placement start %d", giInfo.ProfileId, giInfo.Placement.Start)
@@ -1321,19 +1506,29 @@ func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
 		// deletion of a potentially partially prepared MIG device, it is OK if
 		// CIID and uuid are zero values.
 		mlt := MigLiveTuple{
-			ParentMinor: ms.ParentMinor,
-			ParentUUID:  parentUUID,
-			GIID:        giId,
-			CIID:        ciId,
-			MigUUID:     uuid,
+			ParentMinor:    ms.ParentMinor,
+			ParentPCIBusID: parentPCIBusID,
+			ParentUUID:     parentUUID,
+			GIID:           giId,
+			CIID:           ciId,
+			MigUUID:        uuid,
 		}
 
-		klog.Infof("FindMigDevBySpec result: %+v", mlt)
+		klog.V(4).Infof("FindMigDevBySpec result: %+v", mlt)
 		return &mlt, nil
 	}
 
-	klog.Infof("Iterated through all potential MIG devs -- no candidate found")
+	klog.V(4).Infof("Iterated through all potential MIG devs -- no candidate found")
 	return nil, nil
+}
+
+func (l deviceLib) getGpuInfoByMinor(minor GPUMinor) (*GpuInfo, error) {
+	for _, gpuInfo := range l.gpuInfosByUUID {
+		if gpuInfo.minor == minor {
+			return gpuInfo, nil
+		}
+	}
+	return nil, fmt.Errorf("gpu info not found for minor %d", minor)
 }
 
 // Mutate map `m` in-place: insert into map if the current QualifiedName does
@@ -1343,4 +1538,138 @@ func setMax(m map[resourceapi.QualifiedName]resourceapi.DeviceCapacity, k resour
 	if cur, ok := m[k]; !ok || v.Value.Value() > cur.Value.Value() {
 		m[k] = v
 	}
+}
+
+// Disable GPU Persistence mode
+//
+// Currently persistence mode may be toggled in two ways:
+// 1. Using `nvidia-smi -pm`
+// 2. Using the Legacy NVML API `nvml.SetPersistenceMode`
+//
+// When using nvidia-smi, there are 2 possible scenarios:
+//  1. If nvidia-persistenced is running, then nvidia-smi uses it to toggle
+//     persistence mode.
+//  2. If nvidia-persistenced is not running, then nvidia-smi falls back to the
+//     legacy NVML API.
+//
+// Since we do not know if nvidia-persistenced is managing the GPU or not, we
+// disable persistence mode using nvidia-smi. This will guarantee the operation
+// is successful.
+//
+// Note: we `chroot` into the device root to properly run nvidia-smi.
+func (l deviceLib) disableGPUPersistenceMode(pciAddress string) error {
+	cmd := exec.Command(
+		"chroot",
+		l.devRoot,
+		"nvidia-smi",
+		"-i",
+		pciAddress,
+		"-pm",
+		"0")
+
+	output, err := cmd.CombinedOutput()
+	klog.V(4).Infof("disableGPUPersistenceMode command: %s, output: \n%s", cmd.String(), string(output))
+	if err != nil {
+		return fmt.Errorf("error running nvidia-smi: %w", err)
+	}
+	return nil
+}
+
+// Enable GPU Persistence mode
+//
+// While persistence mode disablement can be done using nvidia-smi, we cannot
+// do the same for enablement. nvidia-persistenced currently does not support
+// hotplug of GPUs.
+// In our case, it triggers the same issue when all GPUs are in passthrough mode
+// and then put back one by one onto the nvidia driver via NodeUnprepareResources.
+// `nvidia-smi -i <id> -pm 1` will fail from the second GPU onwards.
+//
+// Hence, we only support the Legacy GPU persistence mode when the
+// `PassthroughSupport` feature gate is enabled and we're switching between the
+// nvidia driver and the vfio-pci driver to manage the GPU.
+func (l deviceLib) enableGPUPersistenceMode(pciAddress string) error {
+	shutdown, ret := l.ensureNVML()
+	defer shutdown()
+	if ret != nvml.SUCCESS {
+		return fmt.Errorf("error ensuring NVML: %w", ret)
+	}
+
+	device, ret := l.nvmllib.DeviceGetHandleByPciBusId(pciAddress)
+	if ret != nvml.SUCCESS {
+		return fmt.Errorf("error getting device handle by UUID: %w", ret)
+	}
+
+	// Check if persistence mode is already enabled.
+	mode, ret := nvml.DeviceGetPersistenceMode(device)
+	if ret != nvml.SUCCESS {
+		return fmt.Errorf("error getting persistence mode: %w", ret)
+	}
+	if mode == nvml.FEATURE_ENABLED {
+		klog.V(4).Infof("Persistence mode is already enabled for GPU PCI device %s", pciAddress)
+		return nil
+	}
+
+	ret = device.SetPersistenceMode(nvml.FEATURE_ENABLED)
+	if ret != nvml.SUCCESS {
+		return fmt.Errorf("error setting persistence mode: %w", ret)
+	}
+	klog.V(4).Infof("Enabled persistence mode for GPU PCI device %s", pciAddress)
+
+	return nil
+}
+
+// For testing on non-Ampere hardware, set the environment variable
+// NVIDIA_DRA_TEST_FORCE_GPU_ARCH=ampere to force GPU arch to be Ampere.
+// This exercises the prevent-MIG-toggle code paths on any
+// MIG-capable GPU, which is otherwise only reachable on A100.
+var forceToBeAmpere = strings.EqualFold(strings.TrimSpace(os.Getenv("NVIDIA_DRA_TEST_FORCE_GPU_ARCH")), "ampere")
+
+// supportsMIGModeToggle reports whether the GPU supports toggling MIG mode
+// without requiring a GPU reset. Hopper (H100) and newer support reset-less
+// MIG mode toggling. Ampere (A100) does not.
+func supportsMIGModeToggle(dev nvml.Device) bool {
+	if forceToBeAmpere {
+		return false
+	}
+	arch, ret := dev.GetArchitecture()
+	if ret != nvml.SUCCESS {
+		return false
+	}
+	return arch >= nvml.DEVICE_ARCH_HOPPER
+}
+
+func isDynamicMIGCapable(gpuInfo *GpuInfo, dev nvdev.Device) (bool, error) {
+	if !gpuInfo.migCapable {
+		klog.Warningf("GPU %s: hardware does not support MIG - skipping DynamicMIG", gpuInfo.String())
+		return false, nil
+	}
+
+	vMode, vret := dev.GetVirtualizationMode()
+	if vret != nvml.SUCCESS {
+		return false, fmt.Errorf("error getting GPU virtualization mode: %w", vret)
+	}
+
+	// In a vGPU guest the MIG mode and partition size are fixed by the vGPU
+	// profile assigned to the VM — a guest cannot dynamically repartition a
+	// vGPU. Skip DynamicMIG.
+	if vMode == nvml.GPU_VIRTUALIZATION_MODE_VGPU {
+		klog.Warningf("GPU %s: vGPU guest detected — skipping DynamicMIG", gpuInfo.String())
+		return false, nil
+	}
+
+	// Hopper+ supports reset-less MIG mode toggling, so advertise both the full
+	// GPU and the dynamic MIG profiles irrespective of current MIG state.
+	if supportsMIGModeToggle(dev) {
+		return true, nil
+	}
+
+	// On Ampere/A100, once MIG is enabled we can still advertise the dynamic MIG
+	// profiles, but not the full GPU because disabling MIG would require a GPU reset.
+	if gpuInfo.migEnabled {
+		klog.Infof("GPU %s: MIG mode is enabled and cannot be toggled without GPU reset", gpuInfo.String())
+		return true, nil
+	}
+
+	klog.Infof("GPU %s: MIG mode is disabled and cannot be toggled without GPU reset", gpuInfo.String())
+	return false, nil
 }

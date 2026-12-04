@@ -24,7 +24,6 @@ import (
 	nvdev "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
-	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 	pkgflags "github.com/Project-HAMi/k8s-dra-driver/pkg/flags"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -34,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 )
 
@@ -53,6 +51,7 @@ func (d memoryTestDevice) GetMinorNumber() (int, nvml.Return) { return d.index, 
 func (d memoryTestDevice) GetUUID() (string, nvml.Return) {
 	return fmt.Sprintf("GPU-test-%d", d.index), nvml.SUCCESS
 }
+func (d memoryTestDevice) IsMigCapable() (bool, error) { return d.mig, nil }
 func (d memoryTestDevice) IsMigEnabled() (bool, error) { return d.mig, nil }
 func (d memoryTestDevice) GetMemoryInfo() (nvml.Memory, nvml.Return) {
 	return nvml.Memory{Total: d.total}, d.status
@@ -61,8 +60,10 @@ func (d memoryTestDevice) GetName() (string, nvml.Return)                    { r
 func (d memoryTestDevice) GetArchitectureAsString() (string, error)          { return "Blackwell", nil }
 func (d memoryTestDevice) GetBrandAsString() (string, error)                 { return "NVIDIA", nil }
 func (d memoryTestDevice) GetCudaComputeCapabilityAsString() (string, error) { return "12.1", nil }
-func (d memoryTestDevice) GetPCIBusID() (string, error)                      { return "0000:ff:00.0", nil }
-func (d memoryTestDevice) GetAddressingModeAsString() (string, error)        { return "", nil }
+func (d memoryTestDevice) GetPCIBusID() (string, error) {
+	return fmt.Sprintf("0000:%02x:00.0", d.index), nil
+}
+func (d memoryTestDevice) GetAddressingModeAsString() (string, error) { return "", nil }
 func (d memoryTestDevice) GetGpuInstanceProfileInfo(int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
 	return nvml.GpuInstanceProfileInfo{}, nvml.ERROR_NOT_SUPPORTED
 }
@@ -86,11 +87,12 @@ func memoryTestLibrary(devices ...nvdev.Device) *deviceLib {
 		Interface: memoryTestDevices{devices: devices},
 		nvmllib: &nvmlmock.Interface{
 			InitFunc:                       func() nvml.Return { return nvml.SUCCESS },
+			InitWithFlagsFunc:              func(uint32) nvml.Return { return nvml.SUCCESS },
 			ShutdownFunc:                   func() nvml.Return { return nvml.SUCCESS },
 			SystemGetDriverVersionFunc:     func() (string, nvml.Return) { return "580.95.05", nvml.SUCCESS },
 			SystemGetCudaDriverVersionFunc: func() (int, nvml.Return) { return 13000, nvml.SUCCESS },
 		},
-		gpuInfosByUUID: make(map[string]*GpuInfo), gpuUUIDbyMinor: make(map[GPUMinor]string), devhandleByUUID: make(map[string]nvml.Device),
+		gpuInfosByUUID: make(map[string]*GpuInfo), gpuUUIDbyPCIBusID: make(map[PCIBusID]string), devhandleByUUID: make(map[string]nvml.Device),
 	}
 }
 
@@ -100,6 +102,7 @@ func TestGPUMemoryDiscovery(t *testing.T) {
 		enabled, mig        bool
 		status              nvml.Return
 		total, budget, want uint64
+		wantUnknown         bool
 		wantErr             error
 	}{
 		{name: "NVML wins", enabled: true, status: nvml.SUCCESS, total: 8589934592, budget: 68719476736, want: 8589934592},
@@ -107,12 +110,12 @@ func TestGPUMemoryDiscovery(t *testing.T) {
 		{name: "configured fallback", enabled: true, status: nvml.ERROR_NOT_SUPPORTED, budget: 68719476736, want: 68719476736},
 		{name: "unconfigured remains fatal", enabled: true, status: nvml.ERROR_NOT_SUPPORTED, wantErr: nvml.ERROR_NOT_SUPPORTED},
 		{name: "MIG cannot use fallback", enabled: true, status: nvml.ERROR_NOT_SUPPORTED, budget: 68719476736, mig: true, wantErr: errDeviceMemoryUnavailable},
-		{name: "disabled preserves unsupported error", status: nvml.ERROR_NOT_SUPPORTED, budget: 68719476736, wantErr: nvml.ERROR_NOT_SUPPORTED},
+		{name: "disabled leaves unsupported memory unknown", status: nvml.ERROR_NOT_SUPPORTED, budget: 68719476736, wantUnknown: true},
 		{name: "disabled success unchanged", status: nvml.SUCCESS, total: 8589934592, budget: 68719476736, want: 8589934592},
 		{name: "GPU lost remains fatal", enabled: true, status: nvml.ERROR_GPU_IS_LOST, budget: 68719476736, wantErr: nvml.ERROR_GPU_IS_LOST},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, featuregates.FeatureGates(), featuregates.HAMiCoreSupport, tt.enabled)
+			setHAMiCoreForTest(t, tt.enabled)
 			l := memoryTestLibrary()
 			l.deviceMemoryBytes = tt.budget
 			gpu, err := l.getGpuInfo(0, memoryTestDevice{status: tt.status, total: tt.total, mig: tt.mig})
@@ -124,33 +127,39 @@ func TestGPUMemoryDiscovery(t *testing.T) {
 				}
 				return
 			}
-			require.Equal(t, tt.want, gpu.memoryBytes)
+			if tt.wantUnknown {
+				require.Nil(t, gpu.memoryBytes)
+				return
+			}
+			require.NotNil(t, gpu.memoryBytes)
+			require.Equal(t, tt.want, *gpu.memoryBytes)
 		})
 	}
 }
 
 func TestGPUMemoryEnumeration(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, featuregates.FeatureGates(), featuregates.HAMiCoreSupport, true)
+	setHAMiCoreForTest(t, true)
 	l := memoryTestLibrary(memoryTestDevice{status: nvml.ERROR_NOT_SUPPORTED, mig: true}, memoryTestDevice{index: 1, status: nvml.SUCCESS, total: 8589934592})
 	l.deviceMemoryBytes = 68719476736
-	all, perGPU, err := l.enumerateAllPossibleDevices()
+	perGPU, err := l.enumerateAllPossibleDevices()
 	require.NoError(t, err)
+	all := perGPU.GetAllDevices()
 	require.Len(t, all, 1)
 	require.Contains(t, all, "hami-gpu-1")
-	require.Len(t, perGPU, 1)
-	require.Contains(t, perGPU, 1)
+	require.Len(t, perGPU.allocatablesMap, 1)
+	require.Contains(t, perGPU.allocatablesMap, "0000:01:00.0")
 	require.NotContains(t, l.gpuInfosByUUID, "GPU-test-0")
-	require.NotContains(t, l.gpuUUIDbyMinor, 0)
+	require.NotContains(t, l.gpuUUIDbyPCIBusID, "0000:00:00.0")
 	require.Empty(t, l.devhandleByUUID)
 	l = memoryTestLibrary(memoryTestDevice{status: nvml.ERROR_NOT_SUPPORTED, nameStatus: nvml.ERROR_UNKNOWN})
 	l.deviceMemoryBytes = 68719476736
-	_, _, err = l.enumerateAllPossibleDevices()
+	_, err = l.enumerateAllPossibleDevices()
 	require.Error(t, err)
 	require.NotErrorIs(t, err, errDeviceMemoryUnavailable)
 }
 
 func TestPublishResourcesUsesNodeMemoryBudget(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, featuregates.FeatureGates(), featuregates.HAMiCoreSupport, true)
+	setHAMiCoreForTest(t, true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
@@ -178,15 +187,14 @@ func TestPublishResourcesUsesNodeMemoryBudget(t *testing.T) {
 		flags:      &Flags{nodeName: node.Name, preConfiguredDeviceMemory: "4Gi"},
 		clientsets: pkgflags.ClientSets{Core: client},
 	}
-	discover := func() (AllocatableDevices, error) {
+	discover := func() (*PerGPUAllocatableDevices, error) {
 		t.Helper()
 		require.NoError(t, config.loadDeviceMemoryBudget(ctx, true))
 		lib := memoryTestLibrary(memoryTestDevice{status: nvml.ERROR_NOT_SUPPORTED})
 		lib.deviceMemoryBytes = config.deviceMemoryBytes
-		allocatable, _, err := lib.enumerateAllPossibleDevices()
-		return allocatable, err
+		return lib.enumerateAllPossibleDevices()
 	}
-	d.state.allocatable, err = discover()
+	d.state.perGPUAllocatable, err = discover()
 	require.NoError(t, err)
 	require.NoError(t, d.publishResources(ctx, config))
 	wantMemory := resource.MustParse("2Mi")

@@ -58,9 +58,8 @@ VERSION_W_COMMIT = $(VERSION)-$(GIT_COMMIT_SHORT)
 # Shape: 25.8.0-dev-f2eaddd6-chart (no leading v)
 VERSION_GHCR_CHART ?= $(VERSION_W_COMMIT:v%=%)-chart
 
-# nvVersion represents the version of k8s-dra-drvier-gpu that this project is based on
-NVVERSION := 25.12.0
-vNVVERSION := v$(NVVERSION:v%=%)
+# NVVERSION is the sigs.k8s.io/dra-driver-nvidia-gpu release this project is based on.
+NVVERSION := 0.5.1
 
 print-%:
 	@echo $($*)

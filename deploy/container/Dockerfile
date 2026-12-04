@@ -219,8 +219,6 @@ COPY --from=toolkit /artifacts/rpm/usr/bin/nvidia-cdi-hook   /usr/bin/nvidia-cdi
 # COPY --from=build   /artifacts/gpu-kubelet-plugin             /usr/bin/gpu-kubelet-plugin
 # COPY --from=build   /artifacts/webhook                        /usr/bin/webhook
 #
-COPY --from=build   /build/scripts/bind_to_driver.sh         /usr/bin/bind_to_driver.sh
-COPY --from=build   /build/scripts/unbind_from_driver.sh     /usr/bin/unbind_from_driver.sh
 COPY /hack/kubelet-plugin-prestart.sh /usr/bin/kubelet-plugin-prestart.sh
 
 COPY --from=build        /artifacts/hami-kubelet-plugin      /usr/bin/hami-kubelet-plugin

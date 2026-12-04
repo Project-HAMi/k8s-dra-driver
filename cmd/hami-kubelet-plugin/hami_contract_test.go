@@ -43,15 +43,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/client-go/kubernetes/fake"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/utils/ptr"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
-
-	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
-	"github.com/Project-HAMi/k8s-dra-driver/pkg/version"
 )
 
 const (
@@ -65,7 +61,8 @@ func testHAMiGpu() *AllocatableDevice {
 		HAMiGpu: &HAMiGpuInfo{
 			GpuInfo: GpuInfo{
 				UUID:                  "GPU-test-0",
-				memoryBytes:           testGPUMemory,
+				pciBusID:              "0000:00:00.0",
+				memoryBytes:           ptr.To(uint64(testGPUMemory)),
 				cudaComputeCapability: "8.0",
 				driverVersion:         "550.54.15",
 				cudaDriverVersion:     "12.4",
@@ -73,7 +70,6 @@ func testHAMiGpu() *AllocatableDevice {
 					Name:  deviceattribute.StandardDeviceAttributePCIeRoot,
 					Value: resourceapi.DeviceAttribute{StringValue: ptr.To("pci0000:00")},
 				},
-				health: Healthy,
 			},
 		},
 	}
@@ -84,12 +80,7 @@ func testHAMiGpu() *AllocatableDevice {
 // directories. Seed both the Pod lister and API client for resolution and labeling.
 func newTestPrepareDeviceState(t *testing.T, claims ...*resourceapi.ResourceClaim) *DeviceState {
 	t.Helper()
-	// Prepare reads feature gates here and in the upstream driver, both of
-	// which parse a version that is only injected via -ldflags.
-	if version.NVVesion() == "" {
-		t.Skip("requires the version injected by -ldflags; run `make test`")
-	}
-	featuregatetesting.SetFeatureGateDuringTest(t, featuregates.FeatureGates(), featuregates.HAMiCoreSupport, true)
+	setHAMiCoreForTest(t, true)
 	gpu := testHAMiGpu()
 
 	cdi := &CDIHandler{
@@ -132,7 +123,8 @@ func newTestPrepareDeviceState(t *testing.T, claims ...*resourceapi.ResourceClai
 	s := newTestDeviceState(t)
 	s.cdi = cdi
 	s.hamiCoreManager = manager
-	s.allocatable = AllocatableDevices{gpu.CanonicalName(): gpu}
+	s.perGPUAllocatable = &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{}}
+	require.NoError(t, s.perGPUAllocatable.AddAllocatableDevice(gpu))
 	require.NoError(t, s.createCheckpoint(context.Background(), &Checkpoint{V2: &CheckpointV2{NodeBootID: testBootID}}))
 	return s
 }
@@ -180,7 +172,7 @@ func claimDeviceEdits(t *testing.T, s *DeviceState, claimUID string) cdispec.Con
 }
 
 func TestHAMiGpuInfoGetDevice(t *testing.T) {
-	device := testHAMiGpu().GetDevice()
+	device := testHAMiGpu().GetDevice(nil)
 
 	require.Equal(t, "hami-gpu-0", device.Name)
 	require.Equal(t, HAMiGpuDeviceType, *device.Attributes["type"].StringValue)
@@ -206,7 +198,7 @@ func TestHAMiGpuInfoGetDeviceWithoutPCIeRoot(t *testing.T) {
 	gpu := testHAMiGpu()
 	gpu.HAMiGpu.pcieRootAttr = nil
 
-	device := gpu.GetDevice()
+	device := gpu.GetDevice(nil)
 
 	require.NotContains(t, device.Attributes, deviceattribute.StandardDeviceAttributePCIeRoot)
 	require.Equal(t, gpu.UUID(), *device.Attributes["uuid"].StringValue)
@@ -313,9 +305,10 @@ func TestHAMiPrepareNumbersGPUsAcrossConfigGroups(t *testing.T) {
 	s := newTestPrepareDeviceState(t, claim)
 	gpu := testHAMiGpu()
 	gpu.HAMiGpu.UUID = "GPU-test-1"
+	gpu.HAMiGpu.pciBusID = "0000:01:00.0"
 	gpu.HAMiGpu.minor = 1
 	gpu.HAMiGpu.nvmlIndex = 1
-	s.allocatable[gpu.CanonicalName()] = gpu
+	require.NoError(t, s.perGPUAllocatable.AddAllocatableDevice(gpu))
 	s.cdi.specCache.Set(gpu.UUID(), []cdispec.Device{{
 		ContainerEdits: cdispec.ContainerEdits{
 			DeviceNodes: []*cdispec.DeviceNode{{Path: "/dev/nvidia1"}},
@@ -414,7 +407,7 @@ func TestHAMiUnprepareRemovesClaimState(t *testing.T) {
 			require.NoError(t, err)
 
 			if tc.skipDevice {
-				clear(s.allocatable)
+				clear(s.perGPUAllocatable.allocatablesMap)
 			}
 			uid := string(claim.UID)
 			cp, err := s.getCheckpoint(ctx)

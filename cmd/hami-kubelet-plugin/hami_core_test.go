@@ -851,7 +851,7 @@ func TestGetCDIContainerEditsCachePath(t *testing.T) {
 	}}
 	devices := AllocatableDevices{
 		"hami-gpu-0": {
-			HAMiGpu: &HAMiGpuInfo{GpuInfo: GpuInfo{memoryBytes: 16 * 1024 * 1024 * 1024}},
+			HAMiGpu: &HAMiGpuInfo{GpuInfo: GpuInfo{memoryBytes: ptr.To(uint64(16 * 1024 * 1024 * 1024))}},
 		},
 	}
 	wantDirectory := filepath.Join(hostHookPath, "vgpu", "containers", "pod-uid_workload")
@@ -937,7 +937,7 @@ func TestGetCDIContainerEditsDeviceLimitMapping(t *testing.T) {
 					UUID:        fmt.Sprintf("GPU-test-%02d", 10-i),
 					nvmlIndex:   index,
 					minor:       10 - i,
-					memoryBytes: testGPUMemory,
+					memoryBytes: ptr.To(uint64(testGPUMemory)),
 				}})
 				devices[gpu.CanonicalName()] = gpu
 				memoryMiB := int64(2816 * (i + 1))
@@ -1032,7 +1032,7 @@ func TestUnpreparePartialHAMiBeforeCUDAInitialization(t *testing.T) {
 		CheckpointState: ClaimCheckpointStatePrepareStarted,
 		Status:          resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{}},
 	}
-	require.NoError(t, state.unpreparePartiallyPrepairedClaim("claim-uid", partial, (&Checkpoint{}).ToLatestVersion()))
+	require.NoError(t, state.unpreparePartiallyPreparedClaim(context.Background(), "claim-uid", partial, (&Checkpoint{}).ToLatestVersion()))
 	require.NoDirExists(t, directory)
 }
 

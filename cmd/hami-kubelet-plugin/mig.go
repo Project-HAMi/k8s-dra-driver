@@ -1,19 +1,18 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+Copyright The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package main
 
@@ -23,8 +22,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Masterminds/semver/v3"
 	nvdev "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/utils/ptr"
 )
 
 // MigSpecTuple is a 3-tuple precisely describing a physical MIG device
@@ -33,7 +35,8 @@ import (
 // representation is abstract. It does not carry MIG device identity (UUID), and
 // does not express whether that device currently exists.
 type MigSpecTuple struct {
-	ParentMinor GPUMinor
+	ParentMinor    GPUMinor
+	ParentPCIBusID PCIBusID
 	// What is commonly called "MIG profile ID" typically refers to the GPU
 	// Instance Profile ID. The GI profile ID is also what's emitted by
 	// `nvidia-smi mig -lgip` for each profile -- it directly corresponds to a
@@ -70,6 +73,9 @@ type MigLiveTuple struct {
 
 	// Not orthogonal to `ParentMinor`, but convenient for consumers.
 	ParentUUID string `json:"parentUUID"`
+	// `omitempty`: postdates 25.12.0; emitting "parentPCIBusID":"" would
+	// trip CorruptCheckpointError on upgrade. See issue 1080.
+	ParentPCIBusID PCIBusID `json:"parentPCIBusID,omitempty"`
 }
 
 // MigSpec is similar to `MigSpecTuple` as it also fundamentally encodes the
@@ -78,15 +84,24 @@ type MigLiveTuple struct {
 // `MigSpecTuple`, though, the properties in this struct are richer objects for
 // convenience.
 type MigSpec struct {
-	Parent        *GpuInfo
-	Profile       nvdev.MigProfile
-	GIProfileInfo nvml.GpuInstanceProfileInfo
-	Placement     nvml.GpuInstancePlacement
+	Parent *GpuInfo
+	// For the same GI profile, there can be multiple CI profiles (eg: 1g37gb and 1g37gb rev1).
+	// These CI profiles have the same name but have difference in the number of multiprocessors
+	// consumed. We should prefer the CI profile that has the same number of multiprocessors
+	// as the GI profile.
+	// Note: We can only determine this during MIG creation after the GI has been
+	// created. Hence, we store all the CI profiles and pick the valid one during MIG creation.
+	// One more benefit of this is that we can later add an override through an opaque config to
+	// use the alternate CI profile.
+	CandidateProfiles []nvdev.MigProfile
+	GIProfileInfo     nvml.GpuInstanceProfileInfo
+	Placement         nvml.GpuInstancePlacement
 }
 
 func (m *MigSpec) Tuple() *MigSpecTuple {
 	return &MigSpecTuple{
 		ParentMinor:    m.Parent.minor,
+		ParentPCIBusID: m.Parent.pciBusID,
 		ProfileID:      int(m.GIProfileInfo.Id),
 		PlacementStart: int(m.Placement.Start),
 	}
@@ -104,6 +119,73 @@ func (m *MigSpec) Tuple() *MigSpecTuple {
 func (m *MigSpecTuple) ToCanonicalName(profileName string) DeviceName {
 	pname := toRFC1123Compliant(strings.ReplaceAll(profileName, ".", ""))
 	return fmt.Sprintf("gpu-%d-mig-%s-%d-%d", m.ParentMinor, pname, m.ProfileID, m.PlacementStart)
+}
+
+// CommonCapacitiesMig returns the relevant GPU instance profile properties. The
+// device capacity map returned here does however not contain memory slices.
+func CommonCapacitiesMig(p *nvml.GpuInstanceProfileInfo) map[resourceapi.QualifiedName]resourceapi.DeviceCapacity {
+	return map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
+		"multiprocessors": intcap(p.MultiprocessorCount),
+		"copyEngines":     intcap(p.CopyEngineCount),
+		"decoders":        intcap(p.DecoderCount),
+		"encoders":        intcap(p.EncoderCount),
+		"jpegEngines":     intcap(p.JpegCount),
+		"ofaEngines":      intcap(p.OfaCount),
+		// `memory` here is by convention announced in "Bytes". The MIG
+		// profile's MemorySizeMB` property comes straight from NVML and is
+		// documented in the public API docs with "Memory size in MBytes". As it
+		// says "MB" and not MiB", one could assume that unit to be 10^6 Bytes.
+		// However, in nvml.h this type's property is documented with
+		// `memorySizeMB; //!< Device memory size (in MiB)`. Hence, the unit is
+		// 2^20 Bytes (1024 * 1024 Bytes).
+		"memory": intcap(int64(p.MemorySizeMB * 1024 * 1024)),
+	}
+}
+
+// CommonAttributesMig returns device attributes for MIG devices that are
+// in common among the 'static MIG' and 'dynamic MIG' cases.
+func CommonAttributesMig(parent *GpuInfo, profileName string) map[resourceapi.QualifiedName]resourceapi.DeviceAttribute {
+	attrs := map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+		"type": {
+			StringValue: ptr.To("mig"),
+		},
+		"parentUUID": {
+			StringValue: &parent.UUID,
+		},
+		"profile": {
+			StringValue: ptr.To(profileName),
+		},
+		"productName": {
+			StringValue: &parent.productName,
+		},
+		"brand": {
+			StringValue: &parent.brand,
+		},
+		"architecture": {
+			StringValue: &parent.architecture,
+		},
+		"cudaComputeCapability": {
+			VersionValue: ptr.To(semver.MustParse(parent.cudaComputeCapability).String()),
+		},
+		"driverVersion": {
+			VersionValue: ptr.To(semver.MustParse(parent.driverVersion).String()),
+		},
+		"cudaDriverVersion": {
+			VersionValue: ptr.To(semver.MustParse(parent.cudaDriverVersion).String()),
+		},
+	}
+
+	if parent.addressingMode != nil {
+		attrs["addressingMode"] = resourceapi.DeviceAttribute{
+			StringValue: parent.addressingMode,
+		}
+	}
+
+	addDeviceAttribute(attrs, parent.pciBusIDAttr)
+	addDeviceAttribute(attrs, parent.pcieRootAttr)
+	addDeviceAttribute(attrs, parent.numaNodeAttr)
+
+	return attrs
 }
 
 // NewMigSpecTupleFromCanonicalName() attempts to parse a canonical MIG device
@@ -139,7 +221,41 @@ func NewMigSpecTupleFromCanonicalName(n DeviceName) (*MigSpecTuple, error) {
 }
 
 func (m *MigSpec) CanonicalName() DeviceName {
-	return m.Tuple().ToCanonicalName(m.Profile.String())
+	// All profiles are expected to have the same profile name.
+	// So pick the first one.
+	return m.Tuple().ToCanonicalName(m.CandidateProfiles[0].String())
+}
+
+// validateMigProfiles validates the MIG profiles for a given MIG spec.
+// When the mig spec has atleast 2 profiles, this ensures all candidate
+// profiles are using the same GI profile and have the same name.
+func (m *MigSpec) validateMigProfiles() error {
+	// We only validate the profiles when there are atleast 2 profiles.
+	if len(m.CandidateProfiles) < 2 {
+		return nil
+	}
+
+	profile0Info := m.CandidateProfiles[0].GetInfo()
+	giProfileID := profile0Info.GIProfileID
+	profileName := profile0Info.String()
+	for idx := 1; idx < len(m.CandidateProfiles); idx++ {
+		info := m.CandidateProfiles[idx].GetInfo()
+
+		// All profiles are expected to have the same GIProfileID.
+		if giProfileID == -1 {
+			giProfileID = info.GIProfileID
+		} else if giProfileID != info.GIProfileID {
+			return fmt.Errorf("MIG profiles have different GIProfileID: %d and %d", giProfileID, info.GIProfileID)
+		}
+
+		// All profiles are expected to have the same profile name.
+		if profileName == "" {
+			profileName = info.String()
+		} else if profileName != info.String() {
+			return fmt.Errorf("MIG profiles have different profile names: %s and %s", profileName, info.String())
+		}
+	}
+	return nil
 }
 
 type MigProfileInfo struct {

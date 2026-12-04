@@ -1,39 +1,33 @@
 /*
- * Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package main
 
 import (
 	"fmt"
 
-	"github.com/Masterminds/semver"
+	"github.com/Masterminds/semver/v3"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
-)
 
-// Defined similarly as https://pkg.go.dev/k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1#Healthy.
-type HealthStatus string
-
-const (
-	Healthy HealthStatus = "Healthy"
-	// With NVMLDeviceHealthCheck, Unhealthy means that there are critcal xid errors on the device.
-	Unhealthy HealthStatus = "Unhealthy"
+	"github.com/Project-HAMi/k8s-dra-driver/pkg/featuregates"
 )
 
 // Represents a specific, full, physical GPU device.
@@ -41,25 +35,38 @@ type GpuInfo struct {
 	UUID                  string `json:"uuid"`
 	nvmlIndex             int
 	minor                 int
+	migCapable            bool
 	migEnabled            bool
 	vfioEnabled           bool
-	memoryBytes           uint64
+	memoryBytes           *uint64
 	productName           string
 	brand                 string
 	architecture          string
 	cudaComputeCapability string
 	driverVersion         string
 	cudaDriverVersion     string
-	pcieBusID             string
+	pciBusID              string
+	pciBusIDAttr          *deviceattribute.DeviceAttribute
 	pcieRootAttr          *deviceattribute.DeviceAttribute
+	numaNodeAttr          *deviceattribute.DeviceAttribute
 	migProfiles           []*MigProfileInfo
 	addressingMode        *string
-	health                HealthStatus
 
 	// The following properties that can only be known after inspecting MIG
 	// profiles.
 	maxCapacities PartCapacityMap
 	memSliceCount int
+
+	// Fabric Manager attributes. Populated only
+	// when an FM Manager is available and the GPU is visible to NVML at
+	// discovery time.
+	gpuModuleID int
+
+	// partitionsBySize maps an FM partition size (number of GPUs in the
+	// partition) to the partitionId of the partition of that size that
+	// includes this GPU. Used to publish the `partition1`/`partition2`/
+	// `partition4`/`partition8` device attributes.
+	partitionsBySize map[int]int
 }
 
 // Represents a specific (concrete, incarnated, created) MIG device. Annotated
@@ -88,29 +95,31 @@ type MigDeviceInfo struct {
 	parent        *GpuInfo
 	giProfileInfo *nvml.GpuInstanceProfileInfo
 	ciProfileInfo *nvml.ComputeInstanceProfileInfo
-	pcieBusID     string
-	pcieRootAttr  *deviceattribute.DeviceAttribute
-	health        HealthStatus
 }
 
 type VfioDeviceInfo struct {
-	UUID                   string `json:"uuid"`
-	deviceID               string
-	vendorID               string
-	index                  int
-	parent                 *GpuInfo
-	productName            string
-	pcieBusID              string
+	UUID        string `json:"uuid"`
+	deviceID    string
+	vendorID    string
+	index       int
+	parent      *GpuInfo
+	productName string
+	// `omitempty`: postdates 25.12.0; emitting "pciBusID":"" would trip
+	// CorruptCheckpointError on upgrade. See issue 1080.
+	PciBusID               string `json:"pciBusID,omitempty"`
+	pciBusIDAttr           *deviceattribute.DeviceAttribute
 	pcieRootAttr           *deviceattribute.DeviceAttribute
-	numaNode               int
+	numaNodeAttr           *deviceattribute.DeviceAttribute
 	iommuGroup             int
+	iommuFDEnabled         bool
 	addressableMemoryBytes uint64
+	vfioModule             string
 }
 
 // CanonicalName returns the nameused for device announcement (in ResourceSlice
 // objects). There is quite a bit of history to using the minor number for
 // device announcement. Some context can be found at
-// https://github.com/NVIDIA/k8s-dra-driver-gpu/issues/563#issuecomment-3345631087.
+// https://sigs.k8s.io/dra-driver-nvidia-gpu/issues/563#issuecomment-3345631087.
 func (d *GpuInfo) CanonicalName() DeviceName {
 	return fmt.Sprintf("gpu-%d", d.minor)
 }
@@ -157,119 +166,115 @@ func (d *GpuInfo) AddDetailAfterWalkingMigProfiles(maxcap PartCapacityMap, memSl
 	d.memSliceCount = memSliceCount
 }
 
-func (d *GpuInfo) GetDevice() resourceapi.Device {
-	// TODO: Consume GetPCIBusIDAttribute from https://github.com/kubernetes/kubernetes/blob/4c5746c0bc529439f78af458f8131b5def4dbe5d/staging/src/k8s.io/dynamic-resource-allocation/deviceattribute/attribute.go#L39
-	device := resourceapi.Device{
-		Name:       d.CanonicalName(),
-		Attributes: d.PartDevAttributes(),
-		Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
-			"memory": {
-				Value: *resource.NewQuantity(int64(d.memoryBytes), resource.BinarySI),
-			},
+func (d *GpuInfo) Attributes() map[resourceapi.QualifiedName]resourceapi.DeviceAttribute {
+	attrs := map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+		"type": {
+			StringValue: ptr.To(GpuDeviceType),
+		},
+		"uuid": {
+			StringValue: &d.UUID,
+		},
+		"productName": {
+			StringValue: &d.productName,
+		},
+		"brand": {
+			StringValue: &d.brand,
+		},
+		"architecture": {
+			StringValue: &d.architecture,
+		},
+		"cudaComputeCapability": {
+			VersionValue: ptr.To(semver.MustParse(d.cudaComputeCapability).String()),
+		},
+		"driverVersion": {
+			VersionValue: ptr.To(semver.MustParse(d.driverVersion).String()),
+		},
+		"cudaDriverVersion": {
+			VersionValue: ptr.To(semver.MustParse(d.cudaDriverVersion).String()),
 		},
 	}
-	if d.pcieRootAttr != nil {
-		device.Attributes[d.pcieRootAttr.Name] = d.pcieRootAttr.Value
-	}
+
+	addDeviceAttribute(attrs, d.pciBusIDAttr)
+	addDeviceAttribute(attrs, d.pcieRootAttr)
+	addDeviceAttribute(attrs, d.numaNodeAttr)
+
 	if d.addressingMode != nil {
-		device.Attributes["addressingMode"] = resourceapi.DeviceAttribute{
+		attrs["addressingMode"] = resourceapi.DeviceAttribute{
 			StringValue: d.addressingMode,
 		}
+	}
+
+	if featuregates.Enabled(featuregates.FabricManagerPartitioning) {
+		d.addFabricManagerAttributes(attrs)
+	}
+
+	return attrs
+}
+
+// addFabricManagerAttributes publishes the Fabric Manager-derived attributes
+// (`gpuModuleID` and `partitionN`) for this physical GPU. The values are
+// resolved from NVML / FM at discovery time (see attachFabricManagerPartitions).
+func (d *GpuInfo) addFabricManagerAttributes(attrs map[resourceapi.QualifiedName]resourceapi.DeviceAttribute) {
+	if d == nil {
+		return
+	}
+
+	if d.gpuModuleID == 0 && len(d.partitionsBySize) == 0 {
+		klog.V(4).Infof("No Fabric Manager attributes for %s", d.CanonicalName())
+		return
+	}
+
+	klog.V(4).Infof("Adding Fabric Manager attributes for %s: gpuModuleID=%d partitionsBySize=%v",
+		d.CanonicalName(), d.gpuModuleID, d.partitionsBySize)
+	if d.gpuModuleID != 0 {
+		attrs["gpuModuleID"] = resourceapi.DeviceAttribute{
+			IntValue: ptr.To(int64(d.gpuModuleID)),
+		}
+	}
+
+	for size, partitionID := range d.partitionsBySize {
+		key := resourceapi.QualifiedName(fmt.Sprintf("partition%d", size))
+		attrs[key] = resourceapi.DeviceAttribute{
+			IntValue: ptr.To(int64(partitionID)),
+		}
+	}
+}
+
+func (d *GpuInfo) GetDevice() resourceapi.Device {
+	device := resourceapi.Device{
+		Name:       d.CanonicalName(),
+		Attributes: d.Attributes(),
+		Capacity:   d.fullGpuCapacity(),
 	}
 	return device
 }
 
 func (d *MigDeviceInfo) GetDevice() resourceapi.Device {
-	// TODO: Consume GetPCIBusIDAttribute from https://github.com/kubernetes/kubernetes/blob/4c5746c0bc529439f78af458f8131b5def4dbe5d/staging/src/k8s.io/dynamic-resource-allocation/deviceattribute/attribute.go#L39
-	pciBusIDAttrName := resourceapi.QualifiedName(deviceattribute.StandardDeviceAttributePrefix + "pciBusID")
+
+	attrs := CommonAttributesMig(d.parent, d.Profile)
+	attrs["uuid"] = resourceapi.DeviceAttribute{
+		StringValue: &d.UUID,
+	}
+
 	device := resourceapi.Device{
-		Name: d.CanonicalName(),
-		Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-			"type": {
-				// Note: for API stability, it's critical we use the string
-				// "mig" here. In order to not confuse this with implementation
-				// details, I've now hard-coded it here. Replace again with a
-				// constant when we make sure that this constant is used wisely
-				// across the codebase. This was const `MigDeviceType` before
-				// introduction of the dyn MIG feature.
-				StringValue: ptr.To("mig"),
-			},
-			"uuid": {
-				StringValue: &d.UUID,
-			},
-			"parentUUID": {
-				StringValue: &d.parent.UUID,
-			},
-			"profile": {
-				StringValue: &d.Profile,
-			},
-			"productName": {
-				StringValue: &d.parent.productName,
-			},
-			"brand": {
-				StringValue: &d.parent.brand,
-			},
-			"architecture": {
-				StringValue: &d.parent.architecture,
-			},
-			"cudaComputeCapability": {
-				VersionValue: ptr.To(semver.MustParse(d.parent.cudaComputeCapability).String()),
-			},
-			"driverVersion": {
-				VersionValue: ptr.To(semver.MustParse(d.parent.driverVersion).String()),
-			},
-			"cudaDriverVersion": {
-				VersionValue: ptr.To(semver.MustParse(d.parent.cudaDriverVersion).String()),
-			},
-			pciBusIDAttrName: {
-				StringValue: &d.pcieBusID,
-			},
-		},
-		Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
-			"multiprocessors": {
-				Value: *resource.NewQuantity(int64(d.giProfileInfo.MultiprocessorCount), resource.BinarySI),
-			},
-			"copyEngines": {Value: *resource.NewQuantity(int64(d.giProfileInfo.CopyEngineCount), resource.BinarySI)},
-			"decoders":    {Value: *resource.NewQuantity(int64(d.giProfileInfo.DecoderCount), resource.BinarySI)},
-			"encoders":    {Value: *resource.NewQuantity(int64(d.giProfileInfo.EncoderCount), resource.BinarySI)},
-			"jpegEngines": {Value: *resource.NewQuantity(int64(d.giProfileInfo.JpegCount), resource.BinarySI)},
-			"ofaEngines":  {Value: *resource.NewQuantity(int64(d.giProfileInfo.OfaCount), resource.BinarySI)},
-			// `memoryBytes` would be more expressive -- but in the k8s
-			// landscape, that ship has long sailed: container limits for
-			// example also use `memory`. Note that giProfileInfo.MemorySizeMB
-			// has a misleading name -- think of it as MemorySizeMiB (that's
-			// documented in the NVML source).
-			"memory": {Value: *resource.NewQuantity(int64(d.giProfileInfo.MemorySizeMB*1024*1024), resource.BinarySI)},
-		},
+		Name:       d.CanonicalName(),
+		Attributes: attrs,
+		Capacity:   CommonCapacitiesMig(d.giProfileInfo),
 	}
 
 	// Note(JP): noted elsewhere; what's the purpose of announcing memory slices
-	// as capacity? Are users interested? That effectively shows 'placement' to
-	// users. Does it also allow users to request placement? Do we want to allow
-	// users to request specific placement?
+	// as capacity? Do we want to allow users to request specific placement?
 	for i := d.PlacementStart; i < d.PlacementStart+d.PlacementSize; i++ {
-		// TODO: review memorySlice (legacy) vs memory-slice -- I believe I
-		// prefer memory-slice because that works for counters. Do we even need
-		// to announce the slices as capacity?
 		capacity := resourceapi.QualifiedName(fmt.Sprintf("memorySlice%d", i))
 		device.Capacity[capacity] = resourceapi.DeviceCapacity{
 			Value: *resource.NewQuantity(1, resource.BinarySI),
 		}
 	}
-	if d.pcieRootAttr != nil {
-		device.Attributes[d.pcieRootAttr.Name] = d.pcieRootAttr.Value
-	}
-	if d.parent.addressingMode != nil {
-		device.Attributes["addressingMode"] = resourceapi.DeviceAttribute{
-			StringValue: d.parent.addressingMode,
-		}
-	}
+
 	return device
 }
 
 func (d *VfioDeviceInfo) GetDevice() resourceapi.Device {
-	// TODO: Consume GetPCIBusIDAttribute from https://github.com/kubernetes/kubernetes/blob/4c5746c0bc529439f78af458f8131b5def4dbe5d/staging/src/k8s.io/dynamic-resource-allocation/deviceattribute/attribute.go#L39
-	pciBusIDAttrName := resourceapi.QualifiedName(deviceattribute.StandardDeviceAttributePrefix + "pciBusID")
 	device := resourceapi.Device{
 		Name: d.CanonicalName(),
 		Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
@@ -285,14 +290,11 @@ func (d *VfioDeviceInfo) GetDevice() resourceapi.Device {
 			"vendorID": {
 				StringValue: &d.vendorID,
 			},
-			"numa": {
-				IntValue: ptr.To(int64(d.numaNode)),
-			},
-			pciBusIDAttrName: {
-				StringValue: &d.pcieBusID,
-			},
 			"productName": {
 				StringValue: &d.productName,
+			},
+			"iommuFDEnabled": {
+				BoolValue: ptr.To(d.iommuFDEnabled),
 			},
 		},
 		Capacity: map[resourceapi.QualifiedName]resourceapi.DeviceCapacity{
@@ -301,8 +303,24 @@ func (d *VfioDeviceInfo) GetDevice() resourceapi.Device {
 			},
 		},
 	}
-	if d.pcieRootAttr != nil {
-		device.Attributes[d.pcieRootAttr.Name] = d.pcieRootAttr.Value
+
+	addDeviceAttribute(device.Attributes, d.pciBusIDAttr)
+	addDeviceAttribute(device.Attributes, d.pcieRootAttr)
+
+	if featuregates.Enabled(featuregates.FabricManagerPartitioning) {
+		if d.parent == nil {
+			klog.V(4).Infof("No parent GPU for %s; skipping Fabric Manager attributes", d.CanonicalName())
+		} else {
+			d.parent.addFabricManagerAttributes(device.Attributes)
+		}
 	}
+	addDeviceAttribute(device.Attributes, d.numaNodeAttr)
+
 	return device
+}
+
+func addDeviceAttribute(attrs map[resourceapi.QualifiedName]resourceapi.DeviceAttribute, attr *deviceattribute.DeviceAttribute) {
+	if attr != nil {
+		attrs[attr.Name] = attr.Value
+	}
 }

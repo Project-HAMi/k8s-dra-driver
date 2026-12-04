@@ -1,19 +1,18 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+Copyright The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
 
 package common
 
@@ -30,11 +29,50 @@ import (
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
 )
 
+// procDevicesPath and usingAltProcDevices are set at init time from the
+// ALT_PROC_DEVICES_PATH env var. When set, the system is running against mock
+// NVML on CPU-only nodes where /proc/devices lacks NVIDIA entries, and
+// operations that depend on real kernel state should be skipped.
+var (
+	procDevicesPath     = "/proc/devices"
+	usingAltProcDevices bool
+)
+
+func init() {
+	if v := os.Getenv("ALT_PROC_DEVICES_PATH"); v != "" {
+		procDevicesPath = v
+		usingAltProcDevices = true
+	}
+}
+
 const (
-	procDevicesPath      = "/proc/devices"
 	devNvidiaCapsPath    = "/dev/nvidia-caps"
 	nvidiaCapsDeviceName = "nvidia-caps"
 )
+
+// UsingAltProcDevices reports whether an alternative /proc/devices path is
+// configured via ALT_PROC_DEVICES_PATH or ConfigureProcDevicesPath.
+func UsingAltProcDevices() bool {
+	return usingAltProcDevices
+}
+
+// ConfigureProcDevicesPath overrides the /proc/devices path at runtime.
+// Use in tests to set different paths without relying on environment variables.
+func ConfigureProcDevicesPath(path string) {
+	procDevicesPath = path
+	usingAltProcDevices = path != "/proc/devices"
+}
+
+// ResetProcDevicesPath restores the default /proc/devices path.
+// Use in test cleanup to avoid leaking state between tests.
+func ResetProcDevicesPath() {
+	procDevicesPath = "/proc/devices"
+	usingAltProcDevices = false
+	if v := os.Getenv("ALT_PROC_DEVICES_PATH"); v != "" {
+		procDevicesPath = v
+		usingAltProcDevices = true
+	}
+}
 
 type NVcapDeviceInfo struct {
 	Major  int
