@@ -618,7 +618,7 @@ func (l deviceLib) enumerateGpuPciDevices(devs PerGPUMinorAllocatableDevices) (P
 	// Input `devs` contains all devices discovered for announcement so far,
 	// grouped by GPU minor. Flatten input (`devs`) into a list.
 	all := make(AllocatableDevices)
-	for _, devices := range perGPUAllocatable {
+	for _, devices := range devs {
 		maps.Copy(all, devices)
 	}
 
