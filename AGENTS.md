@@ -137,7 +137,7 @@ This section defines the architectural agents within the project for SDD.
     *   `Unconfigure` — rebinds the GPU back to the `nvidia` driver.
     *   Generates CDI `ContainerEdits` that expose the VFIO device node (`/dev/vfio/<iommu_group>`) and suppress `NVIDIA_VISIBLE_DEVICES` via `GetVfioCDIContainerEdits` / `GetVfioCommonCDIContainerEdits`.
     *   Uses per-PCIe-Bus-ID mutex (`perGpuLock`) to ensure concurrent configure/unconfigure operations for the same GPU do not interleave.
-*   **Constraints:** Activated only when `featuregates.PassthroughSupport` is enabled. Mutually exclusive with `DynamicMIG`, `MPSSupport`, and `HAMiCoreSupport`.
+*   **Constraints:** Activated only when `featuregates.PassthroughSupport` is enabled. Mutually exclusive with `DynamicMIG`, `MPSSupport`, `HAMiCoreSupport`, and `NVMLDeviceHealthCheck`.
 
 ### 6. Checkpoint Cleanup Manager
 **Source:** `cmd/hami-kubelet-plugin/cleanup.go`
@@ -156,7 +156,7 @@ This section defines the architectural agents within the project for SDD.
     *   Maps incoming NVML events to `AllocatableDevice` objects via a `devicePlacementMap` (keyed by `<parentUUID, GI, CI>`).
     *   Publishes unhealthy devices to the `Unhealthy() <-chan *AllocatableDevice` channel consumed by the Driver Agent.
     *   Filters known benign XIDs via a configurable skip-list (`additionalXidsToIgnore` flag).
-*   **Constraints:** Activated only when `featuregates.NVMLDeviceHealthCheck` is enabled. Mutually exclusive with `DynamicMIG`.
+*   **Constraints:** Activated only when `featuregates.NVMLDeviceHealthCheck` is enabled. Mutually exclusive with `DynamicMIG` and `PassthroughSupport`.
 
 ### 8. MIG Management (Dynamic MIG)
 **Source:** `cmd/hami-kubelet-plugin/mig.go`
@@ -208,6 +208,7 @@ Feature gates are controlled at runtime via the `--feature-gates` CLI flag. They
 **Mutual exclusion rules enforced at startup (`ValidateFeatureGates`):**
 *   `HAMiCoreSupport` ⊕ `TimeSlicingSettings`, `MPSSupport`, `PassthroughSupport`, `DynamicMIG`, `ComputeDomainCliques`
 *   `DynamicMIG` ⊕ `PassthroughSupport`, `NVMLDeviceHealthCheck`, `MPSSupport`
+*   `PassthroughSupport` ⊕ `NVMLDeviceHealthCheck`
 *   `ComputeDomainCliques` requires `IMEXDaemonsWithDNSNames`
 
 ---

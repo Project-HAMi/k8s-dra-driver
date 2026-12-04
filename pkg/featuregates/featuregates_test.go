@@ -415,3 +415,33 @@ func TestFeatureGateErrorHandling(t *testing.T) {
 		require.False(t, fg.Enabled(TestAlphaFeature1), "Feature state should be unchanged after failed mixed operation")
 	})
 }
+
+func TestValidatePassthroughHealthCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		passthrough bool
+		healthCheck bool
+	}{
+		{"both disabled", false, false},
+		{"passthrough only", true, false},
+		{"health check only", false, true},
+		{"both enabled", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := featureGates
+			featureGates = newFeatureGates(TestVersion)
+			t.Cleanup(func() { featureGates = original })
+			require.NoError(t, FeatureGates().SetFromMap(map[string]bool{
+				string(HAMiCoreSupport):       false,
+				string(PassthroughSupport):    tc.passthrough,
+				string(NVMLDeviceHealthCheck): tc.healthCheck,
+			}))
+			err := ValidateFeatureGates()
+			if tc.passthrough && tc.healthCheck {
+				require.EqualError(t, err, "feature gate PassthroughSupport is currently mutually exclusive with NVMLDeviceHealthCheck")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
