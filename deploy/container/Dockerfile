@@ -17,6 +17,8 @@
 # limitations under the License.
 
 ARG TOOLKIT_CONTAINER_IMAGE=unknown
+# Match HAMi v2.11.1 and the pin in versions.mk.
+ARG HAMI_CORE_BUILD_IMAGE=nvidia/cuda:13.4.3-cudnn-devel-ubi8@sha256:53d7fab8667b6524238d2ff5b03b4be788e7afd7c00e5cd15cc2af8f911d8010
 ARG HAMI_VGPUMONITOR_SOURCE=source
 ARG HAMI_VGPUMONITOR_IMAGE=scratch
 
@@ -28,25 +30,10 @@ ARG BUILDPLATFORM
 # Built on the target platform, emulated in a multi-platform build: build.sh
 # compiles with the native compiler, so building on the build platform would
 # put that platform's libvgpu.so into every image.
-FROM nvidia/cuda:12.9.1-cudnn-devel-ubuntu20.04 AS hami-core-build
+FROM ${HAMI_CORE_BUILD_IMAGE} AS hami-core-build
 
-ENV DEBIAN_FRONTEND=noninteractive
-# HAMi-Core requires CMake >= 3.18, while Ubuntu 20.04 ships 3.16.
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl git; \
-    rm -rf /var/lib/apt/lists/*; \
-    case "$(uname -m)" in \
-        x86_64) cmake_arch=x86_64; cmake_sha=0dc2e9a6860f06bf10bd8fadc03e35d9eeb4df46e33763a7e480e987758f385c ;; \
-        aarch64) cmake_arch=aarch64; cmake_sha=83f8fd91d2038a56556e1400390fcfe42f79602940c494f6c6f1cdae7f9e7f40 ;; \
-        *) echo "Unsupported CMake architecture: $(uname -m)" >&2; exit 1 ;; \
-    esac; \
-    cmake_version=3.31.12; \
-    curl -fsSL --retry 3 -o /tmp/cmake.tar.gz \
-        "https://github.com/Kitware/CMake/releases/download/v${cmake_version}/cmake-${cmake_version}-linux-${cmake_arch}.tar.gz"; \
-    echo "${cmake_sha}  /tmp/cmake.tar.gz" | sha256sum -c -; \
-    tar -xzf /tmp/cmake.tar.gz -C /usr/local --strip-components=1; \
-    rm /tmp/cmake.tar.gz
+RUN dnf --disablerepo=cuda install -y cmake git && dnf clean all
+
 # Only what this stage uses, so that other changes do not rebuild HAMi-Core,
 # which is slow under emulation. Without this repo's .git, hami-core's CMake
 # cannot walk up and stamp this repo's commit into libvgpu.so.
