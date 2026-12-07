@@ -97,8 +97,8 @@ func TestWorkflowsForwardMonitorArguments(t *testing.T) {
 		t.Fatalf("read shared release image: %v: %s", err, output)
 	}
 	releaseImage := strings.TrimSpace(string(output))
-	if !strings.HasPrefix(releaseImage, "projecthami/hami:v2.11.0@sha256:") {
-		t.Fatalf("expected a pinned HAMi v2.11.0 release image, got %q", releaseImage)
+	if !strings.HasPrefix(releaseImage, "projecthami/hami:v2.11.1@sha256:") {
+		t.Fatalf("expected a pinned HAMi v2.11.1 release image, got %q", releaseImage)
 	}
 	defaults := map[string]string{
 		"source": "image",
