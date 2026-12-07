@@ -27,8 +27,8 @@ VERSION  ?= v0.2.1
 # (e.g., in context of Helm).
 vVERSION := v$(VERSION:v%=%)
 
-# The image to build hami-core lib
-HAMI_CORE_BUILD_IMAGE=nvidia/cuda:12.3.2-devel-ubuntu20.04
+# Match HAMi v2.11.1's NVIDIA_IMAGE and the Dockerfile default.
+HAMI_CORE_BUILD_IMAGE=nvidia/cuda:13.4.3-cudnn-devel-ubi8@sha256:53d7fab8667b6524238d2ff5b03b4be788e7afd7c00e5cd15cc2af8f911d8010
 
 # Local builds default to HAMi's development branch (master). Pin REF to a
 # commit for reproducible source builds. GitHub workflows override these values
