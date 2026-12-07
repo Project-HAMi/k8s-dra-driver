@@ -51,7 +51,7 @@ imagePullSecrets: []
 image:
   repository: projecthami/k8s-dra-driver
   pullPolicy: IfNotPresent
-  # Overrides the image tag. Default is "v" + .Chart.AppVersion.
+  # Overrides the image tag. The default is .Chart.AppVersion.
   tag: ""
 
 serviceAccount:
