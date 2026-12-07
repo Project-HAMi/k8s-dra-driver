@@ -73,7 +73,7 @@ Usage: include "hami-dra-driver.selectorLabels" (dict "context" . "componentName
 {{- end }}
 
 {{/*
-Full image reference with tag. Default tag is "v" + .Chart.AppVersion.
+Full image reference with tag. The default tag is .Chart.AppVersion.
 */}}
 {{- define "hami-dra-driver.fullimage" -}}
 {{- $tag := .Chart.AppVersion }}
