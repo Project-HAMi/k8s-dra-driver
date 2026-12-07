@@ -168,7 +168,7 @@ This section defines the architectural agents within the project for SDD.
 *   **Constraints:** Used exclusively within the `DynamicMIG` feature gate code paths.
 
 ### 9. HAMi Core Monitor (Metrics & QoS Agent)
-**Source:** GitHub workflows default to extracting vGPUMonitor from HAMi v2.11.0, pinned by its multi-platform image digest (`HAMI_VGPUMONITOR_SOURCE=image` and `HAMI_VGPUMONITOR_IMAGE`). Local builds default to upstream HAMi `master` (`HAMI_VGPUMONITOR_SOURCE=source`, configurable `HAMI_VGPUMONITOR_REPO` and `HAMI_VGPUMONITOR_REF` for fork development). Workflows retain explicit source-mode overrides.
+**Source:** GitHub workflows default to extracting vGPUMonitor from HAMi v2.11.1, pinned by its multi-platform image digest (`HAMI_VGPUMONITOR_SOURCE=image` and `HAMI_VGPUMONITOR_IMAGE`). Local builds default to upstream HAMi `master` (`HAMI_VGPUMONITOR_SOURCE=source`, configurable `HAMI_VGPUMONITOR_REPO` and `HAMI_VGPUMONITOR_REF` for fork development). Workflows retain explicit source-mode overrides.
 *   **Role:** Exports Prometheus GPU metrics and performs soft-QoS feedback for HAMi-Core virtualized workloads.
 *   **Responsibilities:**
     *   Scans `<hostHookPath>/vgpu/containers/<podUID>_<containerName>/` for `.cache` files created by `libvgpu.so`.
@@ -320,7 +320,7 @@ make -f deploy/container/Makefile build BUILD_MULTI_ARCH_IMAGES=true PUSH_ON_BUI
 | `HAMI_VGPUMONITOR_SOURCE` | `versions.mk` / workflow env | `source` (local default) or `image` (GitHub workflow default); selects monitor packaging mode. |
 | `HAMI_VGPUMONITOR_REPO` | `versions.mk` | HAMi Git repository URL; defaults to `https://github.com/Project-HAMi/HAMi.git`. Source mode can select a fork. |
 | `HAMI_VGPUMONITOR_REF` | `versions.mk` | HAMi source branch/tag/commit; defaults to upstream `master`. |
-| `HAMI_VGPUMONITOR_IMAGE` | `versions.mk` / workflow env | Source image in image mode; workflows default to HAMi v2.11.0 pinned by multi-platform index digest. |
+| `HAMI_VGPUMONITOR_IMAGE` | `versions.mk` / workflow env | Source image in image mode; workflows default to HAMi v2.11.1 pinned by multi-platform index digest. |
 | `HAMI_VGPUMONITOR_RELEASE_IMAGE` | `versions.mk` | Shared, digest-pinned release-image default read by all GitHub workflow argument-loading steps. |
 | `VERSION` | `versions.mk` | Embedded in the binary at link time. |
 | `GIT_COMMIT` | `git describe` | Embedded in the binary at link time. |

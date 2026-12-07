@@ -25,7 +25,7 @@ on:
         required: false
         type: string
       monitor_image:
-        description: 'Compatible HAMi monitor image (tag or digest); defaults to repository variable or pinned HAMi v2.11.0'
+        description: 'Compatible HAMi monitor image (tag or digest); defaults to repository variable or pinned HAMi v2.11.1'
         required: false
         type: string
 
