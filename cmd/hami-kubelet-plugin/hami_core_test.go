@@ -1227,3 +1227,38 @@ func TestGetConsumableCapacityMapIgnoresOtherDrivers(t *testing.T) {
 	require.Equal(t, int64(20), cores.Value())
 	require.Equal(t, int64(1<<30), memory.Value())
 }
+
+func TestHAMiGpuMemoryRequestPolicyAlignment(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		memory uint64
+		want   int64
+	}{
+		{name: "aligned", memory: 16 << 30, want: 16 << 30},
+		{name: "half MiB below aligned", memory: (16 << 30) - bytesPerMiB/2, want: (16 << 30) - bytesPerMiB},
+		{name: "one byte below aligned", memory: (16 << 30) - 1, want: (16 << 30) - bytesPerMiB},
+		{name: "one byte above aligned", memory: (16 << 30) + 1, want: 16 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gpu := &HAMiGpuInfo{GpuInfo: GpuInfo{
+				memoryBytes:           ptr.To(tc.memory),
+				cudaComputeCapability: "8.0.0",
+				driverVersion:         "580.0.0",
+				cudaDriverVersion:     "13.0.0",
+			}}
+			capacity := gpu.GetDevice().Capacity["memory"]
+			policy := capacity.RequestPolicy
+			require.NotNil(t, policy)
+			require.NotNil(t, policy.ValidRange)
+			require.Equal(t, tc.want, capacity.Value.Value())
+			require.Equal(t, tc.want, policy.Default.Value())
+			require.Equal(t, tc.want, policy.ValidRange.Max.Value())
+			require.Equal(t, int64(bytesPerMiB), policy.ValidRange.Min.Value())
+			require.Equal(t, int64(bytesPerMiB), policy.ValidRange.Step.Value())
+			require.LessOrEqual(t, uint64(capacity.Value.Value()), tc.memory)
+			for _, value := range []*resource.Quantity{policy.Default, policy.ValidRange.Max} {
+				require.Zero(t, (value.Value()-policy.ValidRange.Min.Value())%policy.ValidRange.Step.Value())
+			}
+		})
+	}
+}
