@@ -74,6 +74,9 @@ func (d *HAMiGpuInfo) CanonicalName() string {
 
 func (d *HAMiGpuInfo) GetDevice() resourceapi.Device {
 	allowed := true
+	// Keep the default and maximum aligned with the 1Mi request policy step.
+	// Round down so allocatable memory never exceeds the physical capacity.
+	memoryBytes := int64(d.memory() / bytesPerMiB * bytesPerMiB)
 	device := resourceapi.Device{
 		Name: d.CanonicalName(),
 		Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
@@ -121,12 +124,12 @@ func (d *HAMiGpuInfo) GetDevice() resourceapi.Device {
 				},
 			},
 			"memory": {
-				Value: *resource.NewQuantity(int64(d.memory()), resource.BinarySI),
+				Value: *resource.NewQuantity(memoryBytes, resource.BinarySI),
 				RequestPolicy: &resourceapi.CapacityRequestPolicy{
-					Default: resource.NewQuantity(int64(d.memory()), resource.BinarySI),
+					Default: resource.NewQuantity(memoryBytes, resource.BinarySI),
 					ValidRange: &resourceapi.CapacityRequestPolicyRange{
 						Min:  resource.NewQuantity(bytesPerMiB, resource.BinarySI),
-						Max:  resource.NewQuantity(int64(d.memory()), resource.BinarySI),
+						Max:  resource.NewQuantity(memoryBytes, resource.BinarySI),
 						Step: resource.NewQuantity(bytesPerMiB, resource.BinarySI),
 					},
 				},
