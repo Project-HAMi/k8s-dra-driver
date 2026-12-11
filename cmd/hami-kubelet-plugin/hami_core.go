@@ -52,8 +52,8 @@ import (
 
 const bytesPerMiB = 1 << 20
 
-// For deviceinfo.goh
-// TODO: Implements a String method for HAMIGpuInfo
+// For deviceinfo.go
+// TODO: Implements a String method for HAMiGpuInfo
 type HAMiGpuInfo struct {
 	GpuInfo
 }
@@ -507,7 +507,7 @@ func (m *HAMiCoreManager) GetCDIContainerEdits(ctx context.Context, claim *resou
 	})
 	for idx, name := range deviceNames {
 		dev := devs[name]
-		klog.Warningf("HAMiCoreManager GetCDIContainerEdits for dev: %s\n", name)
+		klog.V(4).Infof("HAMiCoreManager GetCDIContainerEdits for dev: %s", name)
 		capNameSMLimit := resourceapi.QualifiedName("cores")
 		capNameMemoryLimit := resourceapi.QualifiedName("memory")
 		SMLimitEnv := fmt.Sprintf("CUDA_DEVICE_SM_LIMIT_%d=%s", idx, "60")
