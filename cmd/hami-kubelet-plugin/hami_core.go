@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +44,7 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
@@ -369,6 +371,67 @@ func containerNameForPodClaimAlias(containers []corev1.Container, claimAlias str
 	return ""
 }
 
+// containerRequestsResource reports whether the container asks for a positive
+// amount of the resource, in its requests or in its limits.
+func containerRequestsResource(container corev1.Container, resourceName string) bool {
+	if resourceName == "" {
+		return false
+	}
+	name := corev1.ResourceName(resourceName)
+	quantity, ok := container.Resources.Requests[name]
+	if !ok {
+		quantity = container.Resources.Limits[name]
+	}
+	return quantity.Sign() > 0
+}
+
+// containerForExtendedResourceClaim resolves only the requests allocated by
+// this driver. A generated claim can also contain requests for other drivers.
+func containerForExtendedResourceClaim(pod *corev1.Pod, claim *resourceapi.ResourceClaim) (string, error) {
+	if claim.Status.Allocation == nil {
+		return "", fmt.Errorf("extended ResourceClaim %s/%s has no allocation", claim.Namespace, claim.Name)
+	}
+
+	mappedRequests := make(map[string]bool)
+	for _, result := range claim.Status.Allocation.Devices.Results {
+		if result.Driver != DriverName {
+			continue
+		}
+		if result.Request == "" {
+			return "", fmt.Errorf("extended ResourceClaim %s/%s has an unnamed allocation request for %s", claim.Namespace, claim.Name, DriverName)
+		}
+		mappedRequests[result.Request] = false
+	}
+	if len(mappedRequests) == 0 {
+		return "", fmt.Errorf("extended ResourceClaim %s/%s has no allocation results for %s", claim.Namespace, claim.Name, DriverName)
+	}
+
+	var containerName string
+	for _, mapping := range pod.Status.ExtendedResourceClaimStatus.RequestMappings {
+		if _, relevant := mappedRequests[mapping.RequestName]; !relevant {
+			continue
+		}
+		requestsResource := func(container corev1.Container) bool {
+			return mapping.ContainerName != "" && container.Name == mapping.ContainerName &&
+				containerRequestsResource(container, mapping.ResourceName)
+		}
+		if !slices.ContainsFunc(pod.Spec.Containers, requestsResource) && !slices.ContainsFunc(pod.Spec.InitContainers, requestsResource) {
+			return "", fmt.Errorf("container %q in pod %s/%s does not request resource %q mapped by extended ResourceClaim %s", mapping.ContainerName, pod.Namespace, pod.Name, mapping.ResourceName, claim.Name)
+		}
+		if containerName != "" && containerName != mapping.ContainerName {
+			return "", fmt.Errorf("extended ResourceClaim %s/%s maps %s requests to multiple containers: %q and %q", claim.Namespace, claim.Name, DriverName, containerName, mapping.ContainerName)
+		}
+		containerName = mapping.ContainerName
+		mappedRequests[mapping.RequestName] = true
+	}
+	for request, mapped := range mappedRequests {
+		if !mapped {
+			return "", fmt.Errorf("extended ResourceClaim %s/%s has no container mapping for %s request %q in pod %s", claim.Namespace, claim.Name, DriverName, request, pod.Name)
+		}
+	}
+	return containerName, nil
+}
+
 // resolveClaimToPod searches the local Pod informer cache, falling back to a
 // live lookup on a cache miss. Validate the reserving Pod's UID and node before
 // mapping the claim to its regular or init container.
@@ -403,13 +466,21 @@ func (m *HAMiCoreManager) resolveClaimToPod(ctx context.Context, claim *resource
 		return nil, "", fmt.Errorf("pod %s/%s is assigned to node %q, not %q", claim.Namespace, consumer.Name, pod.Spec.NodeName, m.nodeName)
 	}
 
+	if status := pod.Status.ExtendedResourceClaimStatus; status != nil && status.ResourceClaimName == claim.Name {
+		containerName, err := containerForExtendedResourceClaim(pod, claim)
+		if err != nil {
+			return nil, "", err
+		}
+		return pod, containerName, nil
+	}
+
 	claimAlias, err := podClaimAliasForResourceClaim(pod, claim.Name)
 	if err != nil {
 		return nil, "", err
 	}
 
-	// HAMi DRA design guarantees one claim per container, but check both
-	// regular and init containers to resolve the exact consumer.
+	// Explicit and template claims use a Pod-local alias in either a regular
+	// container or an init container.
 	containerName := containerNameForPodClaimAlias(pod.Spec.Containers, claimAlias)
 	if containerName == "" {
 		containerName = containerNameForPodClaimAlias(pod.Spec.InitContainers, claimAlias)
@@ -421,10 +492,89 @@ func (m *HAMiCoreManager) resolveClaimToPod(ctx context.Context, claim *resource
 	return pod, containerName, nil
 }
 
-// ensurePodMonitorLabel uses the live Pod, not the informer snapshot, so retries
-// and other claims on the same Pod see the latest labels. UID and resourceVersion
-// in the patch protect against Pod replacement and concurrent metadata changes.
-func (m *HAMiCoreManager) ensurePodMonitorLabel(ctx context.Context, pod *corev1.Pod) error {
+// Each HAMi claim writes the same container cache directory and CUDA limit
+// variables. Check both explicit and generated claims regardless of Prepare order.
+func (m *HAMiCoreManager) checkHAMiCoreClaimCount(ctx context.Context, pod *corev1.Pod, containerName, claimName string) error {
+	var container *corev1.Container
+	for _, containers := range [][]corev1.Container{pod.Spec.Containers, pod.Spec.InitContainers} {
+		if i := slices.IndexFunc(containers, func(c corev1.Container) bool { return c.Name == containerName }); i >= 0 {
+			container = &containers[i]
+			break
+		}
+	}
+	if container == nil {
+		return fmt.Errorf("container %q not found", containerName)
+	}
+
+	// Resolve only this container's aliases. Multiple aliases can name one claim.
+	refs := make(map[string]string)
+	for _, alias := range pod.Spec.ResourceClaims {
+		if !slices.ContainsFunc(container.Resources.Claims, func(c corev1.ResourceClaim) bool { return c.Name == alias.Name }) {
+			continue
+		}
+		name, _, err := resourceclaim.Name(pod, &alias)
+		if err != nil || name == nil {
+			return fmt.Errorf("PodResourceClaim %q in pod %s/%s names no ResourceClaim", alias.Name, pod.Namespace, pod.Name)
+		}
+		via := fmt.Sprintf("PodResourceClaim %q", alias.Name)
+		if alias.ResourceClaimTemplateName != nil {
+			via += fmt.Sprintf(" from ResourceClaimTemplate %q", *alias.ResourceClaimTemplateName)
+		}
+		refs[*name] = via
+	}
+	if status := pod.Status.ExtendedResourceClaimStatus; status != nil {
+		var resources []string
+		for _, mapping := range status.RequestMappings {
+			if mapping.ContainerName == containerName && containerRequestsResource(*container, mapping.ResourceName) &&
+				!slices.Contains(resources, mapping.ResourceName) {
+				resources = append(resources, mapping.ResourceName)
+			}
+		}
+		if len(resources) > 0 {
+			refs[status.ResourceClaimName] = "DRA extended resource " + strings.Join(resources, ", ")
+		}
+	}
+
+	var used []string
+	for _, name := range slices.Sorted(maps.Keys(refs)) {
+		if name != claimName {
+			other, err := m.clientset.ResourceV1().ResourceClaims(pod.Namespace).Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return fmt.Errorf("get ResourceClaim %s/%s: %w", pod.Namespace, name, err)
+			}
+			if other.Status.Allocation == nil {
+				return fmt.Errorf("ResourceClaim %s/%s is not allocated", pod.Namespace, name)
+			}
+			if !slices.ContainsFunc(other.Status.Allocation.Devices.Results, func(r resourceapi.DeviceRequestAllocationResult) bool {
+				return r.Driver == DriverName
+			}) {
+				continue
+			}
+			// A generated claim may supply this container's NIC but another container's GPU.
+			if status := pod.Status.ExtendedResourceClaimStatus; status != nil && status.ResourceClaimName == name {
+				owner, err := containerForExtendedResourceClaim(pod, other)
+				if err != nil {
+					return err
+				}
+				if owner != containerName {
+					continue
+				}
+			}
+		}
+		used = append(used, fmt.Sprintf("%s (%s)", name, refs[name]))
+	}
+	if len(used) > 1 {
+		err := fmt.Errorf("container %q in pod %s/%s uses %d HAMi-Core ResourceClaims (%s); request all GPUs in one ResourceClaim",
+			containerName, pod.Namespace, pod.Name, len(used), strings.Join(used, ", "))
+		klog.Warning(err)
+		return err
+	}
+	return nil
+}
+
+// validateAndLabelPod checks claims and labels against the same live Pod
+// on each retry. The patch guards against replacement and concurrent updates.
+func (m *HAMiCoreManager) validateAndLabelPod(ctx context.Context, pod *corev1.Pod, containerName, claimName string) error {
 	if m.clientset == nil || m.nodeName == "" {
 		return fmt.Errorf("pod client and node name are required for vGPUmonitor labeling")
 	}
@@ -438,6 +588,9 @@ func (m *HAMiCoreManager) ensurePodMonitorLabel(ctx context.Context, pod *corev1
 		}
 		if live.Spec.NodeName != m.nodeName {
 			return fmt.Errorf("pod is assigned to node %q, not %q", live.Spec.NodeName, m.nodeName)
+		}
+		if err := m.checkHAMiCoreClaimCount(ctx, live, containerName, claimName); err != nil {
+			return err
 		}
 		if current := live.Labels[hamiMonitorNodeLabel]; current != "" {
 			if current != m.nodeName {
@@ -458,7 +611,7 @@ func (m *HAMiCoreManager) ensurePodMonitorLabel(ctx context.Context, pod *corev1
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("label Pod %s/%s for vGPUmonitor: %w", pod.Namespace, pod.Name, err)
+		return fmt.Errorf("validate and label Pod %s/%s: %w", pod.Namespace, pod.Name, err)
 	}
 	return nil
 }
@@ -468,9 +621,7 @@ func (m *HAMiCoreManager) GetCDIContainerEdits(ctx context.Context, claim *resou
 	if err != nil {
 		return nil, fmt.Errorf("resolve claim %s to pod/container: %w", claim.UID, err)
 	}
-	if err := m.ensurePodMonitorLabel(ctx, pod); err != nil {
-		// Do not alter cache directories or return successful preparation when
-		// a resolved workload cannot be made discoverable by the monitor.
+	if err := m.validateAndLabelPod(ctx, pod, containerName, claim.Name); err != nil {
 		return nil, err
 	}
 

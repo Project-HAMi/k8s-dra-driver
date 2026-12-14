@@ -91,6 +91,41 @@ bats::on_failure() {
 }
 
 
+require_extended_resources() {
+    local minor
+    minor=$(kubectl version -o json | jq -r '.serverVersion.minor | ltrimstr("+") | rtrimstr("+")')
+    if (( minor < 37 )) && ! kubectl get --raw /metrics |
+        grep -E '^kubernetes_feature_enabled\{[^}]*name="DRAExtendedResource"[^}]*\} 1$' >/dev/null; then
+        skip "DRAExtendedResource is not enabled"
+    fi
+}
+
+# bats test_tags=fastfeedback
+@test "HAMi: native extended resource prepares the generated claim" {
+    require_extended_resources
+    local pod=pod-extended-gpu
+    kubectl create -f tests/bats/specs/extended-resource-pod.yaml
+    kubectl wait --for=condition=Ready "pod/${pod}" --timeout=180s
+    run kubectl exec "${pod}" -- env
+    assert_success
+    assert_line "CUDA_DEVICE_SM_LIMIT_0=100"
+}
+
+
+# bats test_tags=fastfeedback
+@test "HAMi: reject an explicit and an extended GPU claim in the same container" {
+    require_extended_resources
+    kubectl create -f tests/bats/specs/mixed-claims-pod.yaml
+    local uid deadline=$((SECONDS + 180))
+    uid=$(kubectl get pod pod-mixed-claims -o jsonpath='{.metadata.uid}')
+    until kubectl get events --field-selector "involvedObject.uid=${uid},reason=FailedPrepareDynamicResources" \
+        -o jsonpath='{.items[*].message}' | grep -F 'uses 2 HAMi-Core ResourceClaims'; do
+        (( SECONDS < deadline )) || return 1
+        sleep 2
+    done
+}
+
+
 # bats test_tags=fastfeedback
 @test "HAMi: 1 pod, 2 GPUs, each with its own limit" {
     local _specpath="tests/bats/specs/two-gpus.yaml"

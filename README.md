@@ -40,6 +40,14 @@ unsupported, including regular and init containers. Each container may use at
 most one HAMi-Core claim. These restrictions also apply to template-generated
 claims. Separate claims may still share physical GPU capacity.
 
+If a container uses multiple HAMi-Core claims, including one generated for `nvidia.com/gpu`, the driver rejects them during preparation and kubelet reports `FailedPrepareDynamicResources`.
+Request all GPUs for that container in one ResourceClaim.
+
+With DRA extended resources, only one container per Pod (including init containers) may request `nvidia.com/gpu`.
+If multiple containers request it, Kubernetes generates a single ResourceClaim for them.
+The driver cannot prepare the shared claim, so the Pod cannot start.
+To use GPUs in multiple containers, give each container its own explicit ResourceClaim instead.
+
 ## Demo
 
 ```yaml

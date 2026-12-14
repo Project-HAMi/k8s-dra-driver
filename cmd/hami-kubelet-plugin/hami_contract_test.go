@@ -438,3 +438,107 @@ func TestHAMiUnprepareRemovesClaimState(t *testing.T) {
 		})
 	}
 }
+
+// Both claims must fail independently, even if kubelet retries them separately.
+func TestHAMiPrepareContainerClaimLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		extended, otherDriver bool
+	}{
+		{name: "two explicit claims"},
+		{name: "extended and explicit", extended: true},
+		{name: "extended and another driver's claim", extended: true, otherDriver: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			explicit := testHAMiClaim(t, "explicit", 30, "4Gi")
+			second := testHAMiClaim(t, "second", 60, "8Gi")
+			second.Status.ReservedFor = explicit.Status.ReservedFor
+			s := newTestPrepareDeviceState(t, explicit)
+			m := s.hamiCoreManager
+			pod, err := m.podLister.Pods(explicit.Namespace).Get(explicit.Status.ReservedFor[0].Name)
+			require.NoError(t, err)
+			pod = pod.DeepCopy()
+			resources := &pod.Spec.Containers[0].Resources
+			if tc.extended {
+				resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
+				pod.Status.ExtendedResourceClaimStatus = &corev1.PodExtendedResourceClaimStatus{
+					ResourceClaimName: second.Name,
+					RequestMappings: []corev1.ContainerExtendedResourceRequest{{
+						ContainerName: "workload", ResourceName: "nvidia.com/gpu", RequestName: "gpu",
+					}},
+				}
+			} else {
+				pod.Spec.ResourceClaims = append(pod.Spec.ResourceClaims, corev1.PodResourceClaim{Name: "second", ResourceClaimName: &second.Name})
+				resources.Claims = append(resources.Claims, corev1.ResourceClaim{Name: "second"})
+			}
+			if tc.otherDriver {
+				explicit.Status.Allocation.Devices.Results[0].Driver = "other.example.net"
+			}
+			client := fake.NewClientset(pod, explicit, second)
+			m.clientset, m.podLister = client, managerWithPods(t, pod).podLister
+			if tc.otherDriver {
+				_, err := s.Prepare(ctx, second)
+				require.NoError(t, err)
+				return
+			}
+			for _, claim := range []*resourceapi.ResourceClaim{explicit, second} {
+				_, err := s.Prepare(ctx, claim)
+				require.ErrorContains(t, err, "uses 2 HAMi-Core ResourceClaims")
+				require.ErrorContains(t, err, explicit.Name)
+				require.ErrorContains(t, err, second.Name)
+				require.NoFileExists(t, claimSpecPath(s, string(claim.UID)))
+			}
+			require.NoDirExists(t, filepath.Join(m.containerHookPath, "vgpu"))
+			for _, action := range client.Actions() {
+				require.Equal(t, "get", action.GetVerb())
+			}
+			for _, claim := range []*resourceapi.ResourceClaim{explicit, second} {
+				require.NoError(t, s.Unprepare(ctx, kubeletplugin.NamespacedObject{
+					UID: claim.UID, NamespacedName: types.NamespacedName{Namespace: claim.Namespace, Name: claim.Name},
+				}))
+			}
+			cp, err := s.getCheckpoint(ctx)
+			require.NoError(t, err)
+			require.Empty(t, cp.V2.PreparedClaims)
+		})
+	}
+}
+
+// The generated claim supplies RDMA to the explicit GPU's container and a GPU
+// to a different container. Neither container consumes two HAMi claims.
+func TestHAMiPrepareMixedDriverRequestsInDifferentContainers(t *testing.T) {
+	ctx := context.Background()
+	explicit := testHAMiClaim(t, "explicit", 30, "4Gi")
+	generated := testHAMiClaim(t, "generated", 60, "8Gi")
+	generated.Status.ReservedFor = explicit.Status.ReservedFor
+	devices := &generated.Status.Allocation.Devices
+	devices.Results = append(devices.Results, resourceapi.DeviceRequestAllocationResult{
+		Driver: "rdma.example.net", Request: "nic", Pool: testNodeName, Device: "hca-0",
+	})
+
+	s := newTestPrepareDeviceState(t, explicit)
+	m := s.hamiCoreManager
+	pod, err := m.podLister.Pods(explicit.Namespace).Get(explicit.Status.ReservedFor[0].Name)
+	require.NoError(t, err)
+	pod = pod.DeepCopy()
+	pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"rdma.example.net/hca": resource.MustParse("1")}
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
+		Name: "worker", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+	})
+	pod.Status.ExtendedResourceClaimStatus = &corev1.PodExtendedResourceClaimStatus{
+		ResourceClaimName: generated.Name,
+		RequestMappings: []corev1.ContainerExtendedResourceRequest{
+			{ContainerName: "workload", ResourceName: "rdma.example.net/hca", RequestName: "nic"},
+			{ContainerName: "worker", ResourceName: "nvidia.com/gpu", RequestName: "gpu"},
+		},
+	}
+	m.clientset, m.podLister = fake.NewClientset(pod, explicit, generated), managerWithPods(t, pod).podLister
+
+	_, err = s.Prepare(ctx, explicit)
+	require.NoError(t, err)
+	_, err = s.Prepare(ctx, generated)
+	require.NoError(t, err)
+	require.Contains(t, claimDeviceEdits(t, s, "explicit").Env, "CUDA_DEVICE_MEMORY_LIMIT_0=4096m")
+	require.Contains(t, claimDeviceEdits(t, s, "generated").Env, "CUDA_DEVICE_MEMORY_LIMIT_0=8192m")
+}
