@@ -369,6 +369,60 @@ func containerNameForPodClaimAlias(containers []corev1.Container, claimAlias str
 	return ""
 }
 
+// containerForExtendedResourceClaim resolves only the requests allocated by
+// this driver. A generated claim can also contain requests for other drivers.
+func containerForExtendedResourceClaim(pod *corev1.Pod, claim *resourceapi.ResourceClaim) (string, error) {
+	if claim.Status.Allocation == nil {
+		return "", fmt.Errorf("extended ResourceClaim %s/%s has no allocation", claim.Namespace, claim.Name)
+	}
+
+	mappedRequests := make(map[string]bool)
+	for _, result := range claim.Status.Allocation.Devices.Results {
+		if result.Driver != DriverName {
+			continue
+		}
+		if result.Request == "" {
+			return "", fmt.Errorf("extended ResourceClaim %s/%s has an unnamed allocation request for %s", claim.Namespace, claim.Name, DriverName)
+		}
+		mappedRequests[result.Request] = false
+	}
+	if len(mappedRequests) == 0 {
+		return "", fmt.Errorf("extended ResourceClaim %s/%s has no allocation results for %s", claim.Namespace, claim.Name, DriverName)
+	}
+
+	var containerName string
+	for _, mapping := range pod.Status.ExtendedResourceClaimStatus.RequestMappings {
+		if _, relevant := mappedRequests[mapping.RequestName]; !relevant {
+			continue
+		}
+		requestsResource := func(container corev1.Container) bool {
+			if mapping.ContainerName == "" || container.Name != mapping.ContainerName || mapping.ResourceName == "" {
+				return false
+			}
+			name := corev1.ResourceName(mapping.ResourceName)
+			quantity, ok := container.Resources.Requests[name]
+			if !ok {
+				quantity = container.Resources.Limits[name]
+			}
+			return quantity.Sign() > 0
+		}
+		if !slices.ContainsFunc(pod.Spec.Containers, requestsResource) && !slices.ContainsFunc(pod.Spec.InitContainers, requestsResource) {
+			return "", fmt.Errorf("container %q in pod %s/%s does not request resource %q mapped by extended ResourceClaim %s", mapping.ContainerName, pod.Namespace, pod.Name, mapping.ResourceName, claim.Name)
+		}
+		if containerName != "" && containerName != mapping.ContainerName {
+			return "", fmt.Errorf("extended ResourceClaim %s/%s maps %s requests to multiple containers: %q and %q", claim.Namespace, claim.Name, DriverName, containerName, mapping.ContainerName)
+		}
+		containerName = mapping.ContainerName
+		mappedRequests[mapping.RequestName] = true
+	}
+	for request, mapped := range mappedRequests {
+		if !mapped {
+			return "", fmt.Errorf("extended ResourceClaim %s/%s has no container mapping for %s request %q in pod %s", claim.Namespace, claim.Name, DriverName, request, pod.Name)
+		}
+	}
+	return containerName, nil
+}
+
 // resolveClaimToPod searches the local Pod informer cache, falling back to a
 // live lookup on a cache miss. Validate the reserving Pod's UID and node before
 // mapping the claim to its regular or init container.
@@ -403,13 +457,21 @@ func (m *HAMiCoreManager) resolveClaimToPod(ctx context.Context, claim *resource
 		return nil, "", fmt.Errorf("pod %s/%s is assigned to node %q, not %q", claim.Namespace, consumer.Name, pod.Spec.NodeName, m.nodeName)
 	}
 
+	if status := pod.Status.ExtendedResourceClaimStatus; status != nil && status.ResourceClaimName == claim.Name {
+		containerName, err := containerForExtendedResourceClaim(pod, claim)
+		if err != nil {
+			return nil, "", err
+		}
+		return pod, containerName, nil
+	}
+
 	claimAlias, err := podClaimAliasForResourceClaim(pod, claim.Name)
 	if err != nil {
 		return nil, "", err
 	}
 
-	// HAMi DRA design guarantees one claim per container, but check both
-	// regular and init containers to resolve the exact consumer.
+	// Explicit and template claims use a Pod-local alias in either a regular
+	// container or an init container.
 	containerName := containerNameForPodClaimAlias(pod.Spec.Containers, claimAlias)
 	if containerName == "" {
 		containerName = containerNameForPodClaimAlias(pod.Spec.InitContainers, claimAlias)
