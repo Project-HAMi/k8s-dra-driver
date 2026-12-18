@@ -92,6 +92,22 @@ bats::on_failure() {
 
 
 # bats test_tags=fastfeedback
+@test "HAMi: native extended resource prepares the generated claim" {
+    local minor pod=pod-extended-gpu
+    minor=$(kubectl version -o json | jq -r '.serverVersion.minor | ltrimstr("+") | rtrimstr("+")')
+    if (( minor < 37 )) && ! kubectl get --raw /metrics |
+        grep -E '^kubernetes_feature_enabled\{[^}]*name="DRAExtendedResource"[^}]*\} 1$' >/dev/null; then
+        skip "DRAExtendedResource is not enabled"
+    fi
+    kubectl create -f tests/bats/specs/extended-resource-pod.yaml
+    kubectl wait --for=condition=Ready "pod/${pod}" --timeout=180s
+    run kubectl exec "${pod}" -- env
+    assert_success
+    assert_line "CUDA_DEVICE_SM_LIMIT_0=100"
+}
+
+
+# bats test_tags=fastfeedback
 @test "HAMi: 1 pod, 2 GPUs, each with its own limit" {
     local _specpath="tests/bats/specs/two-gpus.yaml"
     local _podname="pod-two-gpus"

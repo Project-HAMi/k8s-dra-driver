@@ -704,6 +704,49 @@ func TestResolveClaimToPod(t *testing.T) {
 	}
 }
 
+func TestResolveClaimToPodExtendedResource(t *testing.T) {
+	const gpu = "nvidia.com/gpu"
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod", UID: "pod-uid"},
+		Spec: corev1.PodSpec{NodeName: "node-a", Containers: []corev1.Container{
+			{Name: "sidecar", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"example.net/other": resource.MustParse("1")}}},
+			{Name: "app", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{gpu: resource.MustParse("1")}}},
+		}},
+		Status: corev1.PodStatus{ExtendedResourceClaimStatus: &corev1.PodExtendedResourceClaimStatus{
+			ResourceClaimName: "generated-gpu",
+			RequestMappings: []corev1.ContainerExtendedResourceRequest{
+				{ContainerName: "sidecar", ResourceName: "example.net/other", RequestName: "other"},
+				{ContainerName: "app", ResourceName: gpu, RequestName: "gpu"},
+			},
+		}},
+	}
+	m := managerWithPods(t, pod)
+	for _, tc := range []struct {
+		name, driver, request, wantError string
+	}{
+		{"ignore other driver", "other.example.net", "other", ""},
+		{"missing mapping", DriverName, "unmapped", "no container mapping"},
+		{"multiple consumers", DriverName, "other", "multiple containers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claim := newResourceClaim("generated-gpu", []resourceapi.ResourceClaimConsumerReference{{
+				Resource: "pods", Name: pod.Name, UID: pod.UID,
+			}})
+			claim.Status.Allocation.Devices.Results = []resourceapi.DeviceRequestAllocationResult{
+				{Driver: tc.driver, Request: tc.request},
+				{Driver: DriverName, Request: "gpu"},
+			}
+			_, container, err := m.resolveClaimToPod(context.Background(), claim)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "app", container)
+		})
+	}
+}
+
 func TestResolveClaimToPodErrors(t *testing.T) {
 	basePod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
