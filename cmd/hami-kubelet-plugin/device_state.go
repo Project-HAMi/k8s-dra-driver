@@ -36,6 +36,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	cperrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
@@ -953,6 +954,8 @@ func (s *DeviceState) validateAdminAccessRequest(claim *resourceapi.ResourceClai
 			continue
 		}
 		adminRequests[r.Request] = struct{}{}
+		// A config naming the main request also applies to its subrequests.
+		adminRequests[resourceclaim.BaseRequestRef(r.Request)] = struct{}{}
 		device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
 		if device != nil && device.Type() != GpuDeviceType && device.Type() != HAMiGpuDeviceType {
 			return fmt.Errorf("claim %s requests admin access on a non-full-GPU device, which is not supported", ResourceClaimToString(claim))
@@ -1775,7 +1778,7 @@ func (s *DeviceState) getConfigResultsMap(allocation *resourceapi.AllocationResu
 			return nil, fmt.Errorf("allocatable not found for device %q", result.Device)
 		}
 		for _, c := range slices.Backward(configs) {
-			if slices.Contains(c.Requests, result.Request) {
+			if configAppliesToRequest(c.Requests, result.Request) {
 				if err := validateDeviceConfigType(c.Config, device, &result); err != nil {
 					return nil, err
 				}
@@ -1793,6 +1796,15 @@ func (s *DeviceState) getConfigResultsMap(allocation *resourceapi.AllocationResu
 	}
 
 	return configResultsMap, nil
+}
+
+// configAppliesToRequest reports whether a config that names requests applies
+// to an allocation result of request. The result of a prioritized list
+// subrequest names "<main request>/<subrequest>", and a config that names only
+// the main request applies to all of its subrequests (see
+// resourceclaim.ConfigForResult).
+func configAppliesToRequest(requests []string, request string) bool {
+	return slices.Contains(requests, request) || slices.Contains(requests, resourceclaim.BaseRequestRef(request))
 }
 
 func getDeviceConfigsWithDefaults(rawConfigs []resourceapi.DeviceAllocationConfiguration) ([]*OpaqueDeviceConfig, error) {
