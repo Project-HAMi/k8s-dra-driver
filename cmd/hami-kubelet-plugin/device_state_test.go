@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
@@ -568,6 +569,7 @@ func TestValidateAdminAccessRequest(t *testing.T) {
 	}
 
 	adminGpu := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "gpu-0", AdminAccess: ptr.To(true)}
+	adminGpuSubrequest := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu/big", Device: "gpu-0", AdminAccess: ptr.To(true)}
 	nonAdminGpu := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "gpu-0"}
 	adminVfio := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "vfio-0", AdminAccess: ptr.To(true)}
 	adminMig := resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "gpu", Device: "mig-0", AdminAccess: ptr.To(true)}
@@ -633,6 +635,17 @@ func TestValidateAdminAccessRequest(t *testing.T) {
 			configs: []resourceapi.DeviceAllocationConfiguration{driverConfig("gpu")},
 		},
 		{
+			name:    "admin-access subrequest with config targeting its main request rejected",
+			results: []resourceapi.DeviceRequestAllocationResult{adminGpuSubrequest},
+			configs: []resourceapi.DeviceAllocationConfiguration{driverConfig("gpu")},
+			wantErr: true,
+		},
+		{
+			name:    "admin-access subrequest with config for another subrequest allowed",
+			results: []resourceapi.DeviceRequestAllocationResult{adminGpuSubrequest},
+			configs: []resourceapi.DeviceAllocationConfiguration{driverConfig("gpu/small")},
+		},
+		{
 			name:    "gpu admin access with config for another driver allowed",
 			results: []resourceapi.DeviceRequestAllocationResult{adminGpu},
 			configs: []resourceapi.DeviceAllocationConfiguration{otherDriverConfig("gpu")},
@@ -656,6 +669,75 @@ func TestValidateAdminAccessRequest(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+// With a prioritized list (firstAvailable), the allocation result names the
+// chosen subrequest ("gpu/big"). A config that names the main request applies
+// to all of its subrequests.
+func TestGetConfigResultsMapPrioritizedListSubrequests(t *testing.T) {
+	tests := []struct {
+		name           string
+		configRequests []string
+		want           map[string]string // request -> time-slice interval
+	}{
+		{
+			name:           "config for the main request applies to its subrequest",
+			configRequests: []string{"gpu"},
+			want:           map[string]string{"gpu/big": "Long", "other": ""},
+		},
+		{
+			name:           "config for the subrequest applies to it",
+			configRequests: []string{"gpu/big"},
+			want:           map[string]string{"gpu/big": "Long", "other": ""},
+		},
+		{
+			name:           "config for another subrequest does not apply",
+			configRequests: []string{"gpu/small"},
+			want:           map[string]string{"gpu/big": "", "other": ""},
+		},
+		{
+			name:           "config for another request does not apply",
+			configRequests: []string{"other"},
+			want:           map[string]string{"gpu/big": "", "other": "Long"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			claim := testHAMiClaim(t, "uid-a", 30, "4Gi")
+			results := claim.Status.Allocation.Devices.Results
+			results[0].Request = "gpu/big"
+			other := results[0]
+			other.Request = "other"
+			claim.Status.Allocation.Devices.Results = append(results, other)
+			// Two requests, so the scheduler keeps the config's requests as written.
+			claim.Status.Allocation.Devices.Config = []resourceapi.DeviceAllocationConfiguration{{
+				Source:   resourceapi.AllocationConfigSourceClaim,
+				Requests: tc.configRequests,
+				DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{
+					Driver: DriverName,
+					Parameters: runtime.RawExtension{Raw: []byte(`{"apiVersion":"resource.nvidia.com/v1beta1","kind":"GpuConfig",` +
+						`"sharing":{"strategy":"TimeSlicing","timeSlicingConfig":{"interval":"Long"}}}`)},
+				}},
+			}}
+			s := newTestPrepareDeviceState(t, claim)
+
+			got, err := s.getConfigResultsMap(claim.Status.Allocation)
+			require.NoError(t, err)
+
+			intervals := map[string]string{}
+			for config, results := range got {
+				interval := ""
+				if gpuConfig, ok := config.(*configapi.GpuConfig); ok && gpuConfig.Sharing != nil && gpuConfig.Sharing.TimeSlicingConfig != nil {
+					interval = string(*gpuConfig.Sharing.TimeSlicingConfig.Interval)
+				}
+				for _, result := range results {
+					intervals[result.Request] = interval
+				}
+			}
+			require.Equal(t, tc.want, intervals)
 		})
 	}
 }
