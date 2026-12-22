@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-extended-gpu
+  labels:
+    env: batssuite
+spec:
+  restartPolicy: Never
+  containers:
+  - name: app
+    image: ubuntu:24.04
+    command: ["sleep", "600"]
+    resources:
+      limits:
+        nvidia.com/gpu: 1
