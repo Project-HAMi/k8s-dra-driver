@@ -747,6 +747,22 @@ func TestResolveClaimToPodExtendedResource(t *testing.T) {
 	}
 }
 
+func TestCheckHAMiCoreClaimCountAbsentTemplateClaim(t *testing.T) {
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		ResourceClaims: []corev1.PodResourceClaim{
+			{Name: "gpu", ResourceClaimName: ptr.To("gpu-claim")},
+			{Name: "other", ResourceClaimTemplateName: ptr.To("other-template")},
+		},
+		Containers: []corev1.Container{{Name: "app", Resources: corev1.ResourceRequirements{
+			Claims: []corev1.ResourceClaim{{Name: "gpu"}, {Name: "other"}},
+		}}},
+	}}
+	m := &HAMiCoreManager{}
+	require.Error(t, m.checkHAMiCoreClaimCount(t.Context(), pod, "app", "gpu-claim"))
+	pod.Status.ResourceClaimStatuses = []corev1.PodResourceClaimStatus{{Name: "other"}}
+	require.NoError(t, m.checkHAMiCoreClaimCount(t.Context(), pod, "app", "gpu-claim"))
+}
+
 func TestResolveClaimToPodErrors(t *testing.T) {
 	basePod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

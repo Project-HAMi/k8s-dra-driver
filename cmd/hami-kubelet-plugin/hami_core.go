@@ -513,8 +513,11 @@ func (m *HAMiCoreManager) checkHAMiCoreClaimCount(ctx context.Context, pod *core
 			continue
 		}
 		name, _, err := resourceclaim.Name(pod, &alias)
-		if err != nil || name == nil {
-			return fmt.Errorf("PodResourceClaim %q in pod %s/%s names no ResourceClaim", alias.Name, pod.Namespace, pod.Name)
+		if err != nil {
+			return err
+		}
+		if name == nil {
+			continue
 		}
 		via := fmt.Sprintf("PodResourceClaim %q", alias.Name)
 		if alias.ResourceClaimTemplateName != nil {
