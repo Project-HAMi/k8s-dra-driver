@@ -1366,7 +1366,11 @@ func (s *DeviceState) applySharingConfig(ctx context.Context, config configapi.S
 
 	if featuregates.Enabled(featuregates.HAMiCoreSupport) {
 		var err error
-		configState.containerEdits, err = s.hamiCoreManager.GetCDIContainerEdits(ctx, claim, requestedDevices)
+		if featuregates.Enabled(featuregates.CgroupMemoryLimits) {
+			configState.containerEdits, err = s.hamiCoreManager.GetCgroupMemoryLimitEdits(ctx, claim, requestedDevices)
+		} else {
+			configState.containerEdits, err = s.hamiCoreManager.GetCDIContainerEdits(ctx, claim, requestedDevices)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("error configuring HAMi-Core claim %s: %w", claim.UID, err)
 		}

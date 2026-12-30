@@ -106,6 +106,14 @@ const (
 	// via --consumable-shares. Note: MPS sharing is not supported when consumable
 	// shares is enabled.
 	ConsumableShares featuregate.Feature = "ConsumableShares"
+
+	// CgroupMemoryLimits limits the GPU memory of HAMi devices through the
+	// NVIDIA driver's cgroup support instead of HAMi-Core. Prepare sets
+	// NVIDIA_GPU_MEMORY_LIMIT from the claim's memory and leaves HAMi-Core out
+	// of the container; the apply-cuda-memory-limits CDI hook applies the limit
+	// to the container's cgroup. Requires HAMiCoreSupport, which publishes the
+	// shareable devices.
+	CgroupMemoryLimits featuregate.Feature = "CgroupMemoryLimits"
 )
 
 // Feature gate Version fields use driver SemVer major.minor.
@@ -215,6 +223,13 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			Version:    version.MajorMinor(0, 5),
 		},
 	},
+	CgroupMemoryLimits: {
+		{
+			Default:    false,
+			PreRelease: featuregate.Alpha,
+			Version:    version.MajorMinor(0, 5),
+		},
+	},
 }
 
 var (
@@ -307,6 +322,10 @@ func ValidateFeatureGates() error {
 
 	if Enabled(DeviceMetadata) && !Enabled(PassthroughSupport) {
 		return fmt.Errorf("feature gate %s requires %s to also be enabled", DeviceMetadata, PassthroughSupport)
+	}
+
+	if Enabled(CgroupMemoryLimits) && !Enabled(HAMiCoreSupport) {
+		return fmt.Errorf("feature gate %s requires %s to also be enabled", CgroupMemoryLimits, HAMiCoreSupport)
 	}
 
 	return nil
