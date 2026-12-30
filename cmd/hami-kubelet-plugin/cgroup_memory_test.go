@@ -197,7 +197,9 @@ func TestGetCgroupMemoryLimitEditsRejectsEnvOverride(t *testing.T) {
 		}, wantErr: "container \"init\" sets NVIDIA_GPU_MEMORY_LIMIT"},
 		{name: "other variable", mutate: setEnv("CUDA_VISIBLE_DEVICES")},
 		{name: "envFrom with another prefix", mutate: setPrefix("APP_")},
-		{name: "envFrom without prefix", mutate: setPrefix("")},
+		// Prepare cannot see the keys of a ConfigMap or Secret, so an envFrom
+		// source without a prefix passes even if it sets the limit.
+		{name: "envFrom without prefix is not checked", mutate: setPrefix("")},
 		{name: "container without the claim", mutate: func(pod *corev1.Pod) {
 			pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
 				Name: "sidecar",

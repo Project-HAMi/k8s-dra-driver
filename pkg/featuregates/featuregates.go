@@ -112,7 +112,9 @@ const (
 	// NVIDIA_GPU_MEMORY_LIMIT from the claim's memory and leaves HAMi-Core out
 	// of the container; the apply-cuda-memory-limits CDI hook applies the limit
 	// to the container's cgroup. Requires HAMiCoreSupport, which publishes the
-	// shareable devices.
+	// shareable devices. On runtimes built with CDI v1.1.0 or older, such as
+	// containerd before 2.4, a value set by the image ENV or by an envFrom
+	// source without a prefix overrides the claim's limit.
 	CgroupMemoryLimits featuregate.Feature = "CgroupMemoryLimits"
 )
 

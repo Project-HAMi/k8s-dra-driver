@@ -84,10 +84,13 @@ func (m *HAMiCoreManager) GetCgroupMemoryLimitEdits(ctx context.Context, claim *
 }
 
 // validateCgroupMemoryEnv rejects containers of the claim that set the limit
-// variables themselves. The runtime keeps both the container's value and the
-// one from the CDI spec, and the hook applies the first, which is the
-// container's. An envFrom source without a prefix is not checked: its keys are
-// only known once kubelet reads the ConfigMap or Secret.
+// variables themselves. Runtimes built with CDI v1.1.0 or older, such as
+// containerd before 2.4, append the CDI value after the container's own
+// environment, and the hook applies the first value it finds, so the
+// container's value wins. CDI v1.1.1 replaces the existing entry instead.
+// Prepare only sees the Pod spec, so two sources stay open on the older
+// runtimes: ENV in the image, and an envFrom source without a prefix, whose
+// keys are only known once kubelet reads the ConfigMap or Secret.
 func (m *HAMiCoreManager) validateCgroupMemoryEnv(ctx context.Context, claim *resourceapi.ResourceClaim) error {
 	pod, _, err := m.resolveClaimToPod(ctx, claim)
 	if err != nil {
