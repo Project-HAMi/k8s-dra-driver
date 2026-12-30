@@ -146,6 +146,7 @@ func TestDefaultFeatureGates(t *testing.T) {
 		// Test that real features have expected defaults
 		require.False(t, fg.Enabled(TimeSlicingSettings), "TimeSlicingSettings should be disabled by default (alpha)")
 		require.False(t, fg.Enabled(HostManagedIMEXDaemon), "HostManagedIMEXDaemon should be disabled by default (alpha)")
+		require.False(t, fg.Enabled(CgroupMemoryLimits), "CgroupMemoryLimits should be disabled by default (alpha)")
 	})
 }
 
@@ -527,6 +528,19 @@ func TestValidateFeatureGates(t *testing.T) {
 			fgMap:       map[featuregate.Feature]bool{HAMiCoreSupport: true},
 			expectError: false,
 			description: "should be valid when only HAMiCoreSupport is enabled",
+		},
+		{
+			name:        "CgroupMemoryLimits enabled with HAMiCoreSupport",
+			fgMap:       map[featuregate.Feature]bool{CgroupMemoryLimits: true, HAMiCoreSupport: true},
+			expectError: false,
+			description: "should be valid when both CgroupMemoryLimits and HAMiCoreSupport are enabled",
+		},
+		{
+			name:         "CgroupMemoryLimits enabled without HAMiCoreSupport",
+			fgMap:        map[featuregate.Feature]bool{CgroupMemoryLimits: true, HAMiCoreSupport: false},
+			expectError:  true,
+			errorMessage: "feature gate CgroupMemoryLimits requires HAMiCoreSupport to also be enabled",
+			description:  "should fail when CgroupMemoryLimits is enabled but HAMiCoreSupport is not",
 		},
 	}
 	for _, other := range []featuregate.Feature{TimeSlicingSettings, MPSSupport, PassthroughSupport, DynamicMIG, ComputeDomainCliques, ConsumableShares, FabricManagerPartitioning} {

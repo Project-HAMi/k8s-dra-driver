@@ -104,6 +104,7 @@ This section defines the architectural agents within the project for SDD.
     *   Implements `Unprepare` — removes all cache directories identified by the claim's ownership marker, or its `.cache` file for older preparations. Cleanup does not require CUDA initialization or a live Pod; directories with neither ownership evidence are left untouched. Ownership inspection/deletion errors propagate to retain retryable cleanup state.
         *   Also removes the exact pre-upgrade `vgpu/claims/<claimUID>/` path through the container-visible hook root, even without `containers/`. Legacy caches are retained during startup, checkpoint migration, idempotent Prepare and shutdown. Delete only on claim release/abandoned preparation through Unprepare, not on a Pod API phase check or a global migration sweep; kubelet orders normal Unprepare after containers stop. Invalid path-like claim UIDs and cleanup failures return errors without discarding checkpoint state.
         *   Retains the Pod's node label until Pod deletion, because another claim/container in the Pod may still need monitoring. HAMi-Core preparation requires `get` and `patch` access to Pods even if the optional monitor sidecar is disabled; custom RBAC must grant these permissions.
+    *   Implements `GetCgroupMemoryLimitEdits`, used instead of `GetCDIContainerEdits` when `featuregates.CgroupMemoryLimits` is enabled: it injects only `NVIDIA_GPU_MEMORY_LIMIT=<MiB>` and `NVIDIA_GPU_MEMORY_REQUEST=0`, with no HAMi-Core mounts, cache directory or Pod label. It rejects a claim whose containers set `NVIDIA_GPU_MEMORY_*` variables themselves, directly or through a matching `envFrom` prefix, because runtimes built with CDI v1.1.0 or older (such as containerd before 2.4) append the CDI value after the container's environment and the hook applies the first value. On those runtimes, a value from the image `ENV` or from an `envFrom` source without a prefix still overrides the limit, because prepare cannot see either. The `apply-cuda-memory-limits` hook that nvcdi adds to each GPU device spec applies the limit to the container's cgroup. All GPUs of the claim must have the same memory limit, because the hook applies one value per container.
     *   Defines `HAMiGpuDeviceType` (`hami-gpu`) constant and `PreparedHAMiGpu` type for tracking prepared HAMi-Core allocations.
     *   `Stop` closes the Pod informer stop channel once, then calls the informer factory's `Shutdown` to await worker/event-handler termination. Repeated or concurrent calls wait for the same shutdown; managers without an informer are safe to stop.
     *   Startup waits up to 30 seconds for the Pod informer cache to sync. Timeout is best-effort: the informer keeps retrying and preparation can use live Pod lookups. Process-context cancellation stops and joins the informer and aborts startup; live lookup and labeling errors still fail preparation.
@@ -204,11 +205,13 @@ Feature gates are controlled at runtime via the `--feature-gates` CLI flag. They
 | `NVMLDeviceHealthCheck`   | Alpha | false | Real-time GPU health monitoring via NVML XID events. |
 | `ComputeDomainCliques`    | Beta  | false | Use `ComputeDomainClique` CRDs for NVLink fabric topology. |
 | `CrashOnNVLinkFabricErrors` | Beta | true | Crash instead of fallback on NVLink fabric initialization errors. |
+| `CgroupMemoryLimits`      | Alpha | false | Limit HAMi device memory through the NVIDIA driver's cgroup support instead of HAMi-Core. |
 
 **Mutual exclusion rules enforced at startup (`ValidateFeatureGates`):**
 *   `HAMiCoreSupport` ⊕ `TimeSlicingSettings`, `MPSSupport`, `PassthroughSupport`, `DynamicMIG`, `ComputeDomainCliques`
 *   `DynamicMIG` ⊕ `PassthroughSupport`, `NVMLDeviceHealthCheck`, `MPSSupport`
 *   `ComputeDomainCliques` requires `IMEXDaemonsWithDNSNames`
+*   `CgroupMemoryLimits` requires `HAMiCoreSupport`
 
 ---
 
